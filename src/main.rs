@@ -37,23 +37,19 @@ fn handle_connection(mut conn: TcpStream) -> io::Result<()> {
     }
 }
 
-fn handle_stream(stream: Result<TcpStream, Error>) {
-    match stream {
-        Ok(conn) => {
-            if let Err(e) = handle_connection(conn) {
-                eprintln!("error: {}", e);
-            }
-        }
-        Err(e) => {
-            eprintln!("error: {}", e);
-        }
-    }
-}
-
 fn main() {
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
 
     for stream in listener.incoming() {
-        handle_stream(stream);
+        match stream {
+            Ok(conn) => {
+                if let Err(e) = handle_connection(conn) {
+                    eprintln!("error: {}", e);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+            }
+        }
     }
 }
