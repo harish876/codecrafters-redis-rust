@@ -27,20 +27,27 @@ async fn handle_connection(mut conn: TcpStream) -> io::Result<()> {
             String::from_utf8(Vec::from(&read_buf[..n]))
         );
         match resp::Value::decode(&read_buf[..n]) {
-            Ok(Some(value)) => match Command::try_from(value) {
+            Ok(Some((value, _consumed))) => match Command::try_from(&value) {
                 Some(Command::PING) => {
                     let cmd = resp::Value::SimpleString("PONG".to_string());
                     cmd.encode(&mut write_buf)?;
                     conn.write_all(&write_buf).await?;
                     write_buf.clear();
                 }
+                Some(Command::ECHO(response)) => {
+                    let reply = Value::BulkString(response);
+                    reply.encode(&mut write_buf)?;
+                    conn.write_all(&write_buf).await?;
+                    write_buf.clear();
+                }
                 None => {}
+                _ => {}
             },
             Ok(None) => {
                 //incomplete, needs more bytes
             }
             Err(e) => {
-                eprintln!("error: {:?}", e);
+                eprintln!("error decoding the buffer: {:?} {:?}", &read_buf[..n], e);
             }
         }
     }
