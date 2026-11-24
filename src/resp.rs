@@ -41,7 +41,9 @@ impl Value {
 
     /// Convenience: encode into a fresh `Vec<u8>` (allocates; handy for tests).
     pub fn encode_to_vec(&self) -> Vec<u8> {
-        todo!()
+        let mut write_buf = Vec::new();
+        self.encode(&mut write_buf).unwrap();
+        return write_buf;
     }
 }
 
