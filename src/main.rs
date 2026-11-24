@@ -7,12 +7,13 @@ use crate::resp::{Command, Value};
 
 use std::io;
 use std::io::{Error, Read, Write};
-
+use std::ops::Add;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
-use crate::db::Db;
+use crate::db::{Db, Entry};
 use tracing::{debug, error, info, instrument};
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -52,13 +53,38 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
                     respond(&mut conn, &mut write_buf, reply).await?;
                 }
                 Command::SET(args) => {
+                    //revisit the way we handle this. We seem to clone quite a bit
                     match args.as_slice() {
+                        [Value::BulkString(key), Value::BulkString(value)] => {
+                            if let Err(e) =
+                                ctx.db_handle.set(key.to_vec(), Entry::new(value.clone()))
+                            {
+                                error!("Error doing SET: {:?}", e);
+                            }
+                        }
                         [
                             Value::BulkString(key),
                             Value::BulkString(value),
-                            _options @ ..,
+                            Value::BulkString(expiry_unit),
+                            Value::BulkString(expiry_duration),
                         ] => {
-                            if let Err(e) = ctx.db_handle.set(key.to_vec(), value.to_vec()) {
+                            let entry = Entry::new(value.clone());
+                            let expires_at: Instant = Instant::now();
+                            let expiry_duration: u64 = String::from_utf8(expiry_duration.clone())
+                                .unwrap()
+                                .parse()
+                                .unwrap_or(0); //we should probably throw this
+
+                            let expires_at: Instant = Instant::now()
+                                + match expiry_unit.to_ascii_uppercase().as_slice() {
+                                    b"EX" => Duration::from_secs(expiry_duration),
+                                    b"PX" => Duration::from_millis(expiry_duration),
+                                    _ => Duration::from_secs(0),
+                                };
+                            if let Err(e) = ctx
+                                .db_handle
+                                .set(key.to_vec(), Entry::with_expiry(value.clone(), expires_at))
+                            {
                                 error!("Error doing SET: {:?}", e);
                             }
                         }
@@ -70,12 +96,12 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
                     respond(&mut conn, &mut write_buf, reply).await?;
                 }
                 Command::GET(args) => match args.as_slice() {
-                    [Value::BulkString(key), _options @ ..] => {
+                    [Value::BulkString(key)] => {
                         let result = ctx.db_handle.get(&key);
                         match result {
                             Ok(val) => match val {
                                 Some(value) => {
-                                    let reply = Value::BulkString(value.into());
+                                    let reply = Value::BulkString(value.get().into());
                                     respond(&mut conn, &mut write_buf, reply).await?;
                                 }
                                 None => {
