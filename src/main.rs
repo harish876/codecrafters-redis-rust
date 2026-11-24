@@ -10,28 +10,31 @@ use std::net::TcpStream;
 
 fn handle_connection(mut conn: TcpStream) -> io::Result<()> {
     let mut buf = [0u8; 1024];
-    let n = conn.read(&mut buf)?;
-    println!(
-        "Client Sent Bytes: {:?}",
-        String::from_utf8(Vec::from(&buf[..n]))
-    );
-    match resp::Value::decode(&buf) {
-        Ok(Some(value)) => match Command::try_from(value) {
-            Some(Command::PING) => {
-                let cmd = resp::Value::SimpleString("PONG".to_string());
-                cmd.encode(&mut conn)?;
-            }
-            None => {}
-        },
-        Ok(None) => {
-            //incomplete, needs more bytes
+    loop {
+        let n = conn.read(&mut buf)?;
+        if (n == 0) {
+            continue;
         }
-        Err(e) => {
-            eprintln!("error: {:?}", e);
+        eprintln!(
+            "Client Sent Bytes: {:?}",
+            String::from_utf8(Vec::from(&buf[..n]))
+        );
+        match resp::Value::decode(&buf[..n]) {
+            Ok(Some(value)) => match Command::try_from(value) {
+                Some(Command::PING) => {
+                    let cmd = resp::Value::SimpleString("PONG".to_string());
+                    cmd.encode(&mut conn)?;
+                }
+                None => {}
+            },
+            Ok(None) => {
+                //incomplete, needs more bytes
+            }
+            Err(e) => {
+                eprintln!("error: {:?}", e);
+            }
         }
     }
-
-    Ok(())
 }
 
 fn handle_stream(stream: Result<TcpStream, Error>) {
