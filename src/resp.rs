@@ -3,17 +3,18 @@
 //! Sans-IO: nothing in here touches a socket. Decoding reads from a byte
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 
-use crate::resp::Command::{PING, UNSUPPORTED};
+use crate::resp::Command::{ECHO, PING, UNSUPPORTED};
 use crate::resp::Value::SimpleString;
 use std::cmp::max;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use tracing::{debug, info};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    SimpleString(String),
+    SimpleString(Vec<u8>),
     Arrays(Vec<Value>),
-    BulkString(String),
+    BulkString(Vec<u8>),
+    NullBulkString,
 }
 
 #[derive(Debug, PartialEq)]
@@ -58,10 +59,7 @@ impl Value {
             Some(i) => {
                 let line = &rest[..i];
                 let consumed = i + 2; //we are at the \r in \r\n
-                return Ok(Some((
-                    Value::SimpleString(String::from_utf8_lossy(line).into_owned()),
-                    consumed,
-                )));
+                return Ok(Some((Value::SimpleString(Vec::from(line)), consumed)));
             }
         }
     }
@@ -77,10 +75,7 @@ impl Value {
                 let str_line = &rest[skipped..];
                 let line = &str_line[..str_length];
                 let consumed = skipped + str_length + 2; //we are at the \r in \r\n
-                return Ok(Some((
-                    Value::BulkString(String::from_utf8_lossy(line).into_owned()),
-                    consumed,
-                )));
+                return Ok(Some((Value::BulkString(Vec::from(line)), consumed)));
             }
         }
     }
@@ -115,8 +110,19 @@ impl Value {
 
     pub fn encode<W: Write>(&self, w: &mut W) -> io::Result<()> {
         match self {
-            Value::SimpleString(val) => write!(w, "+{}\r\n", val),
-            Value::BulkString(val) => write!(w, "${}\r\n{}\r\n", val.len(), val),
+            Value::SimpleString(bytes) => {
+                write!(w, "+")?;
+                w.write_all(bytes)?;
+                w.write_all(b"\r\n") // trailer
+            }
+            Value::BulkString(bytes) => {
+                write!(w, "${}\r\n", bytes.len())?;
+                w.write_all(bytes)?; // content: raw bytes, unchanged
+                w.write_all(b"\r\n") // trailer
+            }
+            Value::NullBulkString => {
+                write!(w, "$-1\r\n")
+            }
             _ => write!(w, "not_implemented, very lazy"),
         }
     }
@@ -131,27 +137,27 @@ impl Value {
 #[derive(Debug)]
 pub enum Command {
     PING,
-    ECHO(String),
+    ECHO(Vec<u8>),
     UNSUPPORTED,
+    SET(Vec<Value>),
+    GET(Vec<Value>),
 }
 
 impl Command {
-    pub fn try_from(value: &Value) -> Option<Command> {
-        // Commands always arrive as an array: [name, args...]
+    pub fn try_from(value: &Value) -> Command {
         let Value::Arrays(items) = value else {
-            return None;
+            return Command::UNSUPPORTED;
+        };
+        let [Value::BulkString(command), args @ ..] = items.as_slice() else {
+            return Command::UNSUPPORTED;
         };
 
-        match items.as_slice() {
-            [Value::BulkString(name), args @ ..] => match name.to_ascii_uppercase().as_str() {
-                "PING" => Some(Command::PING),
-                "ECHO" => match args {
-                    [Value::BulkString(arg)] => Some(Command::ECHO(arg.clone())),
-                    _ => None,
-                },
-                _ => Some(Command::UNSUPPORTED),
-            },
-            _ => None,
+        match (command.to_ascii_uppercase().as_slice(), args) {
+            (b"PING", []) => Command::PING,
+            (b"ECHO", [Value::BulkString(response)]) => Command::ECHO(response.to_vec()),
+            (b"SET", [args @ ..]) => Command::SET(args.to_vec()),
+            (b"GET", [args @ ..]) => Command::GET(args.to_vec()),
+            _ => Command::UNSUPPORTED,
         }
     }
 }
