@@ -3,12 +3,13 @@
 //! Sans-IO: nothing in here touches a socket. Decoding reads from a byte
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 
-use crate::Context;
 use crate::resp::Command::{Echo, Ping, Unsupported};
 use crate::resp::InfoParams::{Replication, UnsupportedInfoArg};
 use crate::resp::Value::SimpleString;
-use std::cmp::max;
+use crate::{Args, Context};
+use std::cmp::{PartialEq, max};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use tracing::{debug, info};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,7 +126,15 @@ impl Value {
             Value::NullBulkString => {
                 write!(w, "$-1\r\n")
             }
-            _ => write!(w, "not_implemented, very lazy"),
+            Value::Arrays(args) => {
+                let array_len = args.len();
+                write!(w, "*{}\r\n", array_len)?;
+
+                for arg in args {
+                    arg.encode(w)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -153,51 +162,6 @@ pub enum InfoParams {
 }
 
 impl InfoParams {}
-
-const MASTER_REPLID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
-pub struct ServerInfo {
-    pub role: String,
-    pub master_replid: String,
-    pub master_repl_offset: usize,
-}
-
-impl ServerInfo {
-    pub fn new() -> Self {
-        return ServerInfo {
-            role: "master".parse().unwrap(),
-            master_replid: MASTER_REPLID.parse().unwrap(),
-            master_repl_offset: 0,
-        };
-    }
-
-    pub fn with_ctx(ctx: &mut Context) -> ServerInfo {
-        let role = match ctx
-            .args
-            .as_ref()
-            .unwrap()
-            .replicaof
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            "MASTER" => "master",
-            _ => "slave",
-        };
-
-        ServerInfo {
-            role: role.parse().unwrap(),
-            master_replid: MASTER_REPLID.parse().unwrap(),
-            master_repl_offset: 0,
-        }
-    }
-
-    pub fn encode(&self) -> Value {
-        let response = format!(
-            "role:{}\n master_replid:{}\nmaster_repl_offset:{}",
-            self.role, self.master_replid, self.master_repl_offset
-        );
-        return Value::BulkString(Vec::from(response));
-    }
-}
 
 impl Command {
     pub fn try_from(value: &Value) -> Command {
@@ -227,4 +191,17 @@ mod tests {
     use super::*;
 
     // TODO: e.g. decode(b"+PONG\r\n"), decode of a partial buffer, encode round-trip.
+
+    #[test]
+    fn decodes_ping_command() {
+        let input = b"*1\r\n$4\r\nPING\r\n";
+
+        let expected = Value::Arrays(vec![Value::BulkString(b"PING".to_vec())]);
+        let mut buf: Vec<u8> = Vec::new();
+        expected.encode(&mut buf).expect("Error while encoding");
+
+        println!("Encoded value: {:?}", std::str::from_utf8(&buf));
+
+        assert_eq!(Value::decode(input), Ok(Some((expected, input.len()))));
+    }
 }
