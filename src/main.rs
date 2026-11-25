@@ -4,7 +4,7 @@ pub mod db;
 pub mod resp;
 
 use crate::db::{Db, Entry};
-use crate::resp::{Command, InfoArgType, Value};
+use crate::resp::{Command, InfoParams, ServerInfo, Value};
 
 use std::io;
 use std::io::{Error, Read, Write};
@@ -54,15 +54,15 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
         );
         match resp::Value::decode(&read_buf[..n]) {
             Ok(Some((value, _consumed))) => match Command::try_from(&value) {
-                Command::PING => {
+                Command::Ping => {
                     let reply = resp::Value::SimpleString(Vec::from("PONG"));
                     respond(&mut conn, &mut write_buf, reply).await?;
                 }
-                Command::ECHO(response) => {
+                Command::Echo(response) => {
                     let reply = Value::BulkString(response);
                     respond(&mut conn, &mut write_buf, reply).await?;
                 }
-                Command::SET(args) => {
+                Command::Set(args) => {
                     //revisit the way we handle this. We seem to clone quite a bit
                     match args.as_slice() {
                         [Value::BulkString(key), Value::BulkString(value)] => {
@@ -105,7 +105,7 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
                     let reply = Value::SimpleString(Vec::from("OK"));
                     respond(&mut conn, &mut write_buf, reply).await?;
                 }
-                Command::GET(args) => match args.as_slice() {
+                Command::Get(args) => match args.as_slice() {
                     [Value::BulkString(key)] => {
                         let result = ctx.db_handle.get(&key);
                         match result {
@@ -128,28 +128,18 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
                         error!("GET did not receive enough args: {:?}", args);
                     }
                 },
-                Command::INFO(arg_type) => {
+                Command::Info(arg_type) => {
                     //TODO: remove hardcoded value
                     let reply = match arg_type {
-                        InfoArgType::Replication => {
-                            let role = match ctx
-                                .args
-                                .as_ref()
-                                .unwrap()
-                                .replicaof
-                                .to_ascii_uppercase()
-                                .as_str()
-                            {
-                                "MASTER" => "master",
-                                _ => "slave",
-                            };
-                            Value::BulkString(Vec::from(format!("role:{}", role)))
+                        InfoParams::Replication => {
+                            let info = ServerInfo::with_ctx(ctx);
+                            info.encode()
                         }
                         _ => Value::BulkString(Vec::from("not_implemented")),
                     };
                     respond(&mut conn, &mut write_buf, reply).await?;
                 }
-                Command::UNSUPPORTED => {}
+                Command::Unsupported => {}
             },
             Ok(None) => {
                 //incomplete, needs more bytes

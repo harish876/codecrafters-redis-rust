@@ -3,8 +3,9 @@
 //! Sans-IO: nothing in here touches a socket. Decoding reads from a byte
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 
-use crate::resp::Command::{ECHO, PING, UNSUPPORTED};
-use crate::resp::InfoArgType::{Replication, UnsupportedInfoArg};
+use crate::Context;
+use crate::resp::Command::{Echo, Ping, Unsupported};
+use crate::resp::InfoParams::{Replication, UnsupportedInfoArg};
 use crate::resp::Value::SimpleString;
 use std::cmp::max;
 use std::io::{self, Read, Write};
@@ -137,39 +138,86 @@ impl Value {
 
 #[derive(Debug)]
 pub enum Command {
-    PING,
-    ECHO(Vec<u8>),
-    UNSUPPORTED,
-    SET(Vec<Value>),
-    GET(Vec<Value>),
-    INFO(InfoArgType),
+    Ping,
+    Echo(Vec<u8>),
+    Unsupported,
+    Set(Vec<Value>),
+    Get(Vec<Value>),
+    Info(InfoParams),
 }
 
 #[derive(Debug)]
-pub enum InfoArgType {
+pub enum InfoParams {
     Replication,
     UnsupportedInfoArg,
+}
+
+impl InfoParams {}
+
+const MASTER_REPLID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
+pub struct ServerInfo {
+    pub role: String,
+    pub master_replid: String,
+    pub master_repl_offset: usize,
+}
+
+impl ServerInfo {
+    pub fn new() -> Self {
+        return ServerInfo {
+            role: "master".parse().unwrap(),
+            master_replid: MASTER_REPLID.parse().unwrap(),
+            master_repl_offset: 0,
+        };
+    }
+
+    pub fn with_ctx(ctx: &mut Context) -> ServerInfo {
+        let role = match ctx
+            .args
+            .as_ref()
+            .unwrap()
+            .replicaof
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "MASTER" => "master",
+            _ => "slave",
+        };
+
+        ServerInfo {
+            role: role.parse().unwrap(),
+            master_replid: MASTER_REPLID.parse().unwrap(),
+            master_repl_offset: 0,
+        }
+    }
+
+    pub fn encode(&self) -> Value {
+        let response = format!(
+            "role:{}\n master_replid:{}\nmaster_repl_offset:{}",
+            self.role, self.master_replid, self.master_repl_offset
+        );
+        return Value::BulkString(Vec::from(response));
+    }
 }
 
 impl Command {
     pub fn try_from(value: &Value) -> Command {
         let Value::Arrays(items) = value else {
-            return Command::UNSUPPORTED;
+            return Command::Unsupported;
         };
         let [Value::BulkString(command), args @ ..] = items.as_slice() else {
-            return Command::UNSUPPORTED;
+            return Command::Unsupported;
         };
 
         match (command.to_ascii_uppercase().as_slice(), args) {
-            (b"PING", []) => Command::PING,
+            (b"PING", []) => Command::Ping,
             (b"INFO", [Value::BulkString(arg)]) => match arg.to_ascii_uppercase().as_slice() {
-                b"REPLICATION" => Command::INFO(Replication),
-                _ => Command::INFO(UnsupportedInfoArg),
+                b"REPLICATION" => Command::Info(Replication),
+                _ => Command::Info(UnsupportedInfoArg),
             },
-            (b"ECHO", [Value::BulkString(response)]) => Command::ECHO(response.to_vec()),
-            (b"SET", [args @ ..]) => Command::SET(args.to_vec()),
-            (b"GET", [args @ ..]) => Command::GET(args.to_vec()),
-            _ => Command::UNSUPPORTED,
+            (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
+            (b"SET", [args @ ..]) => Command::Set(args.to_vec()),
+            (b"GET", [args @ ..]) => Command::Get(args.to_vec()),
+            _ => Command::Unsupported,
         }
     }
 }
