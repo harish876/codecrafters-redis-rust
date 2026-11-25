@@ -264,8 +264,11 @@ fn parse_request(ctx: &Context, read_buf: &mut [u8; 1024], n: usize) -> Value {
                 _ => Value::SimpleString(Vec::from("error")),
             },
             Command::ReplConf => Value::SimpleString(Vec::from("OK")),
-            //TODO: remove hardcoded value
-            Command::Psync(_, _) => Value::SimpleString(Vec::from("FULLRESYNC <REPL_ID> 0")),
+            Command::Psync(_, _) => Value::SimpleString(Vec::from(format!(
+                "FULLRESYNC {} 0",
+                ctx.server_info.master_replid
+            ))),
+
             Command::Unsupported => Value::SimpleString(Vec::from("error")),
         },
         Ok(None) => {
