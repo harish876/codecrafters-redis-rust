@@ -4,6 +4,7 @@
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 
 use crate::resp::Command::{ECHO, PING, UNSUPPORTED};
+use crate::resp::InfoArgType::{Replication, UnsupportedInfoArg};
 use crate::resp::Value::SimpleString;
 use std::cmp::max;
 use std::io::{self, Read, Write};
@@ -141,6 +142,13 @@ pub enum Command {
     UNSUPPORTED,
     SET(Vec<Value>),
     GET(Vec<Value>),
+    INFO(InfoArgType),
+}
+
+#[derive(Debug)]
+pub enum InfoArgType {
+    Replication,
+    UnsupportedInfoArg,
 }
 
 impl Command {
@@ -154,6 +162,10 @@ impl Command {
 
         match (command.to_ascii_uppercase().as_slice(), args) {
             (b"PING", []) => Command::PING,
+            (b"INFO", [Value::BulkString(arg)]) => match arg.to_ascii_uppercase().as_slice() {
+                b"REPLICATION" => Command::INFO(Replication),
+                _ => Command::INFO(UnsupportedInfoArg),
+            },
             (b"ECHO", [Value::BulkString(response)]) => Command::ECHO(response.to_vec()),
             (b"SET", [args @ ..]) => Command::SET(args.to_vec()),
             (b"GET", [args @ ..]) => Command::GET(args.to_vec()),

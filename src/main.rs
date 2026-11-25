@@ -4,7 +4,7 @@ pub mod db;
 pub mod resp;
 
 use crate::db::{Db, Entry};
-use crate::resp::{Command, Value};
+use crate::resp::{Command, InfoArgType, Value};
 
 use std::io;
 use std::io::{Error, Read, Write};
@@ -119,6 +119,14 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
                         error!("GET did not receive enough args: {:?}", args);
                     }
                 },
+                Command::INFO(arg_type) => {
+                    //TODO: remove hardcoded value
+                    let reply = match arg_type {
+                        InfoArgType::Replication => Value::BulkString(Vec::from("role:master")),
+                        _ => Value::BulkString(Vec::from("not_implemented")),
+                    };
+                    respond(&mut conn, &mut write_buf, reply).await?;
+                }
                 Command::UNSUPPORTED => {}
             },
             Ok(None) => {
