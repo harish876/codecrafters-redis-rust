@@ -3,6 +3,7 @@
 pub mod db;
 pub mod resp;
 
+use crate::db::{Db, Entry};
 use crate::resp::{Command, Value};
 
 use std::io;
@@ -13,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
-use crate::db::{Db, Entry};
+use clap::Parser;
 use tracing::{debug, error, info, instrument};
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -142,6 +143,16 @@ async fn respond(
     Ok(())
 }
 
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Args {
+    #[arg(short, long, default_value_t = 6379)]
+    port: usize,
+
+    #[arg(short, long)]
+    verbose: bool,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -151,9 +162,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let ctx = Context::new();
+    let args = Args::parse();
 
-    let listener = TcpListener::bind("127.0.0.1:6379").await?;
-    info!("Listening on port 6379\n");
+    if args.verbose {
+        println!("Starting with config: {:?}", args);
+    }
+
+    let addr = format!("127.0.0.1:{}", args.port);
+    let listener = TcpListener::bind(addr).await?;
+    info!("Listening on port {}\n", args.port);
 
     loop {
         let (stream, _) = listener.accept().await?;
