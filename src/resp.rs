@@ -3,7 +3,7 @@
 //! Sans-IO: nothing in here touches a socket. Decoding reads from a byte
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 
-use crate::resp::Command::{Echo, Ping, Unsupported};
+use crate::resp::Command::{Echo, Ping, ReplConf, Unsupported};
 use crate::resp::InfoParams::{Replication, UnsupportedInfoArg};
 use crate::resp::Value::SimpleString;
 use crate::{Args, Context};
@@ -153,6 +153,7 @@ pub enum Command {
     Set(Vec<Value>),
     Get(Vec<Value>),
     Info(InfoParams),
+    ReplConf,
 }
 
 #[derive(Debug)]
@@ -178,6 +179,7 @@ impl Command {
                 b"REPLICATION" => Command::Info(Replication),
                 _ => Command::Info(UnsupportedInfoArg),
             },
+            (b"REPLCONF", [_args @ ..]) => ReplConf,
             (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
             (b"SET", [args @ ..]) => Command::Set(args.to_vec()),
             (b"GET", [args @ ..]) => Command::Get(args.to_vec()),

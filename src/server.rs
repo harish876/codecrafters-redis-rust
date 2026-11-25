@@ -61,6 +61,7 @@ pub struct ServerInfo {
     pub role: ServerRole,
     pub master_replid: String,
     pub master_repl_offset: usize,
+    pub port: usize,
 
     //If the instance is a replica, these additional fields are provided:
     pub master_host: Option<String>,
@@ -73,6 +74,7 @@ impl ServerInfo {
             role: ServerRole::MASTER,
             master_replid: MASTER_REPLID.parse().unwrap(),
             master_repl_offset: 0,
+            port: 6379,
 
             master_host: None,
             master_port: None,
@@ -89,6 +91,7 @@ impl ServerInfo {
             role,
             master_replid: MASTER_REPLID.parse().unwrap(),
             master_repl_offset: 0,
+            port: args.port,
 
             master_host: None,
             master_port: None,
@@ -160,7 +163,7 @@ impl ServerInfo {
     2. Writes the write buffer into the socket and awaits
     3. Clears the write buffer once done
 */
-async fn respond(
+async fn send(
     conn: &mut TcpStream,
     mut write_buf: &mut Vec<u8>,
     reply: Value,
@@ -171,7 +174,7 @@ async fn respond(
     Ok(())
 }
 
-pub async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result<()> {
+pub async fn handle_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
     let mut read_buf = [0u8; 1024];
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     loop {
@@ -183,104 +186,95 @@ pub async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Re
             "Client Sent Bytes: {:?}",
             String::from_utf8(Vec::from(&read_buf[..n]))
         );
-        match resp::Value::decode(&read_buf[..n]) {
-            Ok(Some((value, _consumed))) => match Command::try_from(&value) {
-                Command::Ping => {
-                    let reply = resp::Value::SimpleString(Vec::from("PONG"));
-                    respond(&mut conn, &mut write_buf, reply).await?;
-                }
-                Command::Echo(response) => {
-                    let reply = Value::BulkString(response);
-                    respond(&mut conn, &mut write_buf, reply).await?;
-                }
-                Command::Set(args) => {
-                    //revisit the way we handle this. We seem to clone quite a bit
-                    match args.as_slice() {
-                        [Value::BulkString(key), Value::BulkString(value)] => {
-                            if let Err(e) =
-                                ctx.db_handle.set(key.to_vec(), Entry::new(value.clone()))
-                            {
-                                error!("Error doing SET: {:?}", e);
-                            }
-                        }
-                        [
-                            Value::BulkString(key),
-                            Value::BulkString(value),
-                            Value::BulkString(expiry_unit),
-                            Value::BulkString(expiry_duration),
-                        ] => {
-                            let entry = Entry::new(value.clone());
-                            let expires_at: Instant = Instant::now();
-                            let expiry_duration: u64 = String::from_utf8(expiry_duration.clone())
-                                .unwrap()
-                                .parse()
-                                .unwrap_or(0); //we should probably throw this
+        let response: Value = parse_request(ctx, &mut read_buf, n);
+        send(&mut conn, &mut write_buf, response).await?;
+    }
+    Ok(())
+}
 
-                            let expires_at: Instant = Instant::now()
-                                + match expiry_unit.to_ascii_uppercase().as_slice() {
-                                    b"EX" => Duration::from_secs(expiry_duration),
-                                    b"PX" => Duration::from_millis(expiry_duration),
-                                    _ => Duration::from_secs(0),
-                                };
-                            if let Err(e) = ctx
-                                .db_handle
-                                .set(key.to_vec(), Entry::with_expiry(value.clone(), expires_at))
-                            {
-                                error!("Error doing SET: {:?}", e);
-                            }
-                        }
-                        _ => {
-                            error!("SET did not receive enough args: {:?}", args);
+fn parse_request(ctx: &Context, read_buf: &mut [u8; 1024], n: usize) -> Value {
+    match resp::Value::decode(&read_buf[..n]) {
+        Ok(Some((value, _consumed))) => match Command::try_from(&value) {
+            Command::Ping => Value::SimpleString(Vec::from("PONG")),
+            Command::Echo(response) => Value::BulkString(response),
+            Command::Set(args) => {
+                //revisit the way we handle this. We seem to clone quite a bit
+                match args.as_slice() {
+                    [Value::BulkString(key), Value::BulkString(value)] => {
+                        if let Err(e) = ctx.db_handle.set(key.to_vec(), Entry::new(value.clone())) {
+                            error!("Error doing SET: {:?}", e);
                         }
                     }
-                    let reply = Value::SimpleString(Vec::from("OK"));
-                    respond(&mut conn, &mut write_buf, reply).await?;
-                }
-                Command::Get(args) => match args.as_slice() {
-                    [Value::BulkString(key)] => {
-                        let result = ctx.db_handle.get(&key);
-                        match result {
-                            Ok(val) => match val {
-                                Some(value) => {
-                                    let reply = Value::BulkString(value.get().into());
-                                    respond(&mut conn, &mut write_buf, reply).await?;
-                                }
-                                None => {
-                                    let reply = Value::NullBulkString;
-                                    respond(&mut conn, &mut write_buf, reply).await?;
-                                }
-                            },
-                            Err(e) => {
-                                error!("Error doing GET: {:?}", e);
-                            }
+                    [
+                        Value::BulkString(key),
+                        Value::BulkString(value),
+                        Value::BulkString(expiry_unit),
+                        Value::BulkString(expiry_duration),
+                    ] => {
+                        let entry = Entry::new(value.clone());
+                        let expires_at: Instant = Instant::now();
+                        let expiry_duration: u64 = String::from_utf8(expiry_duration.clone())
+                            .unwrap()
+                            .parse()
+                            .unwrap_or(0); //we should probably throw this
+
+                        let expires_at: Instant = Instant::now()
+                            + match expiry_unit.to_ascii_uppercase().as_slice() {
+                                b"EX" => Duration::from_secs(expiry_duration),
+                                b"PX" => Duration::from_millis(expiry_duration),
+                                _ => Duration::from_secs(0),
+                            };
+                        if let Err(e) = ctx
+                            .db_handle
+                            .set(key.to_vec(), Entry::with_expiry(value.clone(), expires_at))
+                        {
+                            error!("Error doing SET: {:?}", e);
                         }
                     }
                     _ => {
-                        error!("GET did not receive enough args: {:?}", args);
+                        error!("SET did not receive enough args: {:?}", args);
                     }
-                },
-                Command::Info(arg_type) => {
-                    //TODO: remove hardcoded value
-                    let reply = match arg_type {
-                        InfoParams::Replication => {
-                            let server_info = &ctx.server_info;
-                            server_info.encode()
-                        }
-                        _ => Value::BulkString(Vec::from("not_implemented")),
-                    };
-                    respond(&mut conn, &mut write_buf, reply).await?;
                 }
-                Command::Unsupported => {}
+                Value::SimpleString(Vec::from("OK"))
+            }
+            Command::Get(args) => match args.as_slice() {
+                [Value::BulkString(key)] => {
+                    let result = ctx.db_handle.get(&key);
+                    match result {
+                        Ok(val) => match val {
+                            Some(value) => Value::BulkString(value.get().into()),
+                            None => Value::NullBulkString,
+                        },
+                        Err(e) => {
+                            error!("Error doing GET: {:?}", e);
+                            Value::SimpleString(Vec::from("error"))
+                        }
+                    }
+                }
+                _ => {
+                    error!("GET did not receive enough args: {:?}", args);
+                    Value::SimpleString(Vec::from("error"))
+                }
             },
-            Ok(None) => {
-                //incomplete, needs more bytes
-            }
-            Err(e) => {
-                eprintln!("error decoding the buffer: {:?} {:?}", &read_buf[..n], e);
-            }
+            Command::Info(arg_type) => match arg_type {
+                InfoParams::Replication => {
+                    let server_info = &ctx.server_info;
+                    server_info.encode()
+                }
+                _ => Value::SimpleString(Vec::from("error")),
+            },
+            Command::ReplConf => Value::SimpleString(Vec::from("OK")),
+            Command::Unsupported => Value::SimpleString(Vec::from("error")),
+        },
+        Ok(None) => {
+            //incomplete, needs more bytes
+            Value::SimpleString(Vec::from("error"))
+        }
+        Err(e) => {
+            eprintln!("error decoding the buffer: {:?} {:?}", &read_buf[..n], e);
+            Value::SimpleString(Vec::from("error"))
         }
     }
-    Ok(())
 }
 
 pub async fn init_server() -> Result<(Context, TcpListener), Box<dyn std::error::Error>> {
@@ -299,25 +293,67 @@ pub async fn init_server() -> Result<(Context, TcpListener), Box<dyn std::error:
     info!("Listening on port {}\n", ctx.args.as_ref().unwrap().port);
 
     match server_info.role {
-        ServerRole::REPLICA => try_replica_master_handshake(server_info).await?,
+        ServerRole::REPLICA => try_replica_master_handshake(&ctx).await?,
         _ => {}
     }
     Ok((ctx, listener))
 }
 
-async fn try_replica_master_handshake(
-    server_info: &ServerInfo,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
+    let server_info = &ctx.server_info;
     let master_host = server_info.master_host.as_ref().unwrap();
     let master_port = server_info.master_port.as_ref().unwrap();
     let addr = format!("{}:{}", master_host, master_port).parse()?;
     debug!("Replica-Master handshake addr:{}", addr);
 
     let socket = TcpSocket::new_v4()?;
-    let mut conn = socket.connect(addr).await?;
+    let mut stream = socket.connect(addr).await?;
+    let mut read_buf = [0u8; 1024];
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
 
+    // handshake-1
     let request = Value::Arrays(Vec::from([Value::BulkString(Vec::from("PING"))]));
-    respond(&mut conn, &mut write_buf, request).await?;
+    send(&mut stream, &mut write_buf, request).await?;
+
+    //wait for response-1
+    read(ctx, &mut stream, &mut read_buf).await?; // PONG
+
+    // handshake-2
+    let request = Value::Arrays(Vec::from([
+        Value::BulkString(Vec::from("REPLCONF")),
+        Value::BulkString(Vec::from("listening-port")),
+        Value::BulkString(Vec::from(server_info.port.to_string())),
+    ]));
+    send(&mut stream, &mut write_buf, request).await?;
+
+    //wait for response-2
+    read(ctx, &mut stream, &mut read_buf).await?; // OK
+
+    // handshake-3
+    let request = Value::Arrays(Vec::from([
+        Value::BulkString(Vec::from("REPLCONF")),
+        Value::BulkString(Vec::from("capa")),
+        Value::BulkString(Vec::from("psync2")),
+    ]));
+    send(&mut stream, &mut write_buf, request).await?;
+
+    //wait for response-2
+    read(ctx, &mut stream, &mut read_buf).await?; // OK
+
     Ok(())
+}
+
+async fn read(
+    ctx: &Context,
+    stream: &mut TcpStream,
+    read_buf: &mut [u8; 1024],
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let n = stream.read(read_buf).await?;
+    let response = parse_request(ctx, read_buf, n);
+
+    debug!(
+        "response from master on handshake: {:?}",
+        std::str::from_utf8(&read_buf[..n]),
+    );
+    Ok(response)
 }

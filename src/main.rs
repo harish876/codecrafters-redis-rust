@@ -17,10 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (ctx, listener) = server::init_server().await?;
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
         let mut ctx_handle = ctx.clone();
         tokio::spawn(async move {
-            if let Err(e) = server::handle_connection(&mut ctx_handle, stream).await {
+            if let Err(e) = server::handle_connection(&mut ctx_handle, &mut stream).await {
                 eprintln!("connection error: {e}");
             }
         });
