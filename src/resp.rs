@@ -154,6 +154,7 @@ pub enum Command {
     Get(Vec<Value>),
     Info(InfoParams),
     ReplConf,
+    Psync(Vec<u8>, i32),
 }
 
 #[derive(Debug)]
@@ -179,6 +180,12 @@ impl Command {
                 b"REPLICATION" => Command::Info(Replication),
                 _ => Command::Info(UnsupportedInfoArg),
             },
+            (b"PSYNC", [Value::BulkString(replication_id), Value::BulkString(offset)]) => {
+                Command::Psync(
+                    replication_id.to_vec(),
+                    std::str::from_utf8(offset).unwrap().parse().unwrap(),
+                )
+            }
             (b"REPLCONF", [_args @ ..]) => ReplConf,
             (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
             (b"SET", [args @ ..]) => Command::Set(args.to_vec()),

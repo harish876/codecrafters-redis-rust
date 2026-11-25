@@ -264,6 +264,8 @@ fn parse_request(ctx: &Context, read_buf: &mut [u8; 1024], n: usize) -> Value {
                 _ => Value::SimpleString(Vec::from("error")),
             },
             Command::ReplConf => Value::SimpleString(Vec::from("OK")),
+            //TODO: remove hardcoded value
+            Command::Psync(_, _) => Value::SimpleString(Vec::from("FULLRESYNC <REPL_ID> 0")),
             Command::Unsupported => Value::SimpleString(Vec::from("error")),
         },
         Ok(None) => {
@@ -318,7 +320,7 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     //wait for response-1
     read(ctx, &mut stream, &mut read_buf).await?; // PONG
 
-    // handshake-2
+    // handshake-2a
     let request = Value::Arrays(Vec::from([
         Value::BulkString(Vec::from("REPLCONF")),
         Value::BulkString(Vec::from("listening-port")),
@@ -326,10 +328,10 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     ]));
     send(&mut stream, &mut write_buf, request).await?;
 
-    //wait for response-2
+    //wait for response-2a
     read(ctx, &mut stream, &mut read_buf).await?; // OK
 
-    // handshake-3
+    // handshake-2b
     let request = Value::Arrays(Vec::from([
         Value::BulkString(Vec::from("REPLCONF")),
         Value::BulkString(Vec::from("capa")),
@@ -337,8 +339,19 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     ]));
     send(&mut stream, &mut write_buf, request).await?;
 
-    //wait for response-2
+    //wait for response-2b
     read(ctx, &mut stream, &mut read_buf).await?; // OK
+
+    // handshake-3
+    let request = Value::Arrays(Vec::from([
+        Value::BulkString(Vec::from("PSYNC")),
+        Value::BulkString(Vec::from("?")),
+        Value::BulkString(Vec::from("-1")),
+    ]));
+    send(&mut stream, &mut write_buf, request).await?;
+
+    //wait for response-3
+    read(ctx, &mut stream, &mut read_buf).await?; // FULLRESYNC
 
     Ok(())
 }
