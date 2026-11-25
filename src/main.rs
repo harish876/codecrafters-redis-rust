@@ -20,6 +20,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Clone)]
 pub struct Context {
+    pub args: Option<Args>,
     pub db_handle: Db,
 }
 
@@ -27,6 +28,14 @@ impl Context {
     fn new() -> Context {
         Context {
             db_handle: Db::new(),
+            args: None,
+        }
+    }
+
+    fn with_args(args: Args) -> Context {
+        Context {
+            db_handle: Db::new(),
+            args: Some(args.clone()), //can we remove this copy?
         }
     }
 }
@@ -122,7 +131,20 @@ async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Result
                 Command::INFO(arg_type) => {
                     //TODO: remove hardcoded value
                     let reply = match arg_type {
-                        InfoArgType::Replication => Value::BulkString(Vec::from("role:master")),
+                        InfoArgType::Replication => {
+                            let role = match ctx
+                                .args
+                                .as_ref()
+                                .unwrap()
+                                .replicaof
+                                .to_ascii_uppercase()
+                                .as_str()
+                            {
+                                "MASTER" => "master",
+                                _ => "slave",
+                            };
+                            Value::BulkString(Vec::from(format!("role:{}", role)))
+                        }
                         _ => Value::BulkString(Vec::from("not_implemented")),
                     };
                     respond(&mut conn, &mut write_buf, reply).await?;
@@ -151,11 +173,14 @@ async fn respond(
     Ok(())
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(version, about)]
-struct Args {
+pub struct Args {
     #[arg(short, long, default_value_t = 6379)]
     port: usize,
+
+    #[arg(short, long, default_value = "master")]
+    replicaof: String,
 
     #[arg(short, long)]
     verbose: bool,
@@ -169,16 +194,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let ctx = Context::new();
     let args = Args::parse();
+    let ctx = &Context::with_args(args);
 
-    if args.verbose {
-        println!("Starting with config: {:?}", args);
-    }
-
-    let addr = format!("127.0.0.1:{}", args.port);
+    let addr = format!("127.0.0.1:{}", ctx.args.as_ref().unwrap().port);
     let listener = TcpListener::bind(addr).await?;
-    info!("Listening on port {}\n", args.port);
+    info!("Listening on port {}\n", ctx.args.as_ref().unwrap().port);
 
     loop {
         let (stream, _) = listener.accept().await?;
