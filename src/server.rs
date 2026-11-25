@@ -204,10 +204,10 @@ pub async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Re
                             }
                         }
                         [
-                        Value::BulkString(key),
-                        Value::BulkString(value),
-                        Value::BulkString(expiry_unit),
-                        Value::BulkString(expiry_duration),
+                            Value::BulkString(key),
+                            Value::BulkString(value),
+                            Value::BulkString(expiry_unit),
+                            Value::BulkString(expiry_duration),
                         ] => {
                             let entry = Entry::new(value.clone());
                             let expires_at: Instant = Instant::now();
@@ -218,10 +218,10 @@ pub async fn handle_connection(ctx: &mut Context, mut conn: TcpStream) -> io::Re
 
                             let expires_at: Instant = Instant::now()
                                 + match expiry_unit.to_ascii_uppercase().as_slice() {
-                                b"EX" => Duration::from_secs(expiry_duration),
-                                b"PX" => Duration::from_millis(expiry_duration),
-                                _ => Duration::from_secs(0),
-                            };
+                                    b"EX" => Duration::from_secs(expiry_duration),
+                                    b"PX" => Duration::from_millis(expiry_duration),
+                                    _ => Duration::from_secs(0),
+                                };
                             if let Err(e) = ctx
                                 .db_handle
                                 .set(key.to_vec(), Entry::with_expiry(value.clone(), expires_at))
@@ -298,15 +298,16 @@ pub async fn init_server() -> Result<(Context, TcpListener), Box<dyn std::error:
     let listener = TcpListener::bind(addr).await?;
     info!("Listening on port {}\n", ctx.args.as_ref().unwrap().port);
 
-    //if replica then we must try connecting to master here
     match server_info.role {
-        ServerRole::REPLICA => try_replica_master_handshake(server_info).await?
+        ServerRole::REPLICA => try_replica_master_handshake(server_info).await?,
         _ => {}
     }
     Ok((ctx, listener))
 }
 
-async fn try_replica_master_handshake(server_info: &ServerInfo) -> Result<(), Box<dyn std::error::Error>> {
+async fn try_replica_master_handshake(
+    server_info: &ServerInfo,
+) -> Result<(), Box<dyn std::error::Error>> {
     let master_host = server_info.master_host.as_ref().unwrap();
     let master_port = server_info.master_port.as_ref().unwrap();
     let addr = format!("{}:{}", master_host, master_port).parse()?;
