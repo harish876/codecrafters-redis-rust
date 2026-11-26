@@ -18,6 +18,7 @@ pub enum Value {
     Arrays(Vec<Value>),
     BulkString(Vec<u8>),
     NullBulkString,
+    RdbFile(Vec<u8>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -133,6 +134,11 @@ impl Value {
                 for arg in args {
                     arg.encode(w)?;
                 }
+                Ok(())
+            }
+            Value::RdbFile(bytes) => {
+                write!(w, "${}\r\n", bytes.len())?;
+                w.write_all(bytes)?;
                 Ok(())
             }
         }
