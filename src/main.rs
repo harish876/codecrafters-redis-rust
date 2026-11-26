@@ -1,12 +1,13 @@
 #![allow(unused_imports)]
 
-mod constants;
+pub mod command;
+pub mod constants;
 pub mod db;
 pub mod resp;
 pub mod server;
 
 use crate::db::{Db, Entry};
-use crate::resp::{Command, InfoParams, Value};
+use crate::resp::Value;
 use crate::server::{Args, Context};
 
 use std::io;

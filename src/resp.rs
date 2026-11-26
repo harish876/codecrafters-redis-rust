@@ -2,9 +2,6 @@
 //!
 //! Sans-IO: nothing in here touches a socket. Decoding reads from a byte
 //! slice the caller owns; encoding writes into anything that implements `Write`.
-
-use crate::resp::Command::{Echo, Ping, ReplConf, Unsupported};
-use crate::resp::InfoParams::{Replication, UnsupportedInfoArg};
 use crate::resp::Value::SimpleString;
 use crate::{Args, Context};
 use std::cmp::{PartialEq, max};
@@ -84,6 +81,26 @@ impl Value {
         }
     }
 
+    pub fn decode_rdb_string(
+        buf: &[u8],
+        start: usize,
+    ) -> Result<Option<(Value, usize)>, DecodeError> {
+        assert_eq!(start, 1); // something is wrong if we ever pass something other than 1
+        let rest = &buf[start..]; // we are looking at the buffer from the start offset, but we haven't skipped the $
+        match rest.windows(2).position(|w| w == b"\r\n") {
+            None => Ok(None),
+            Some(i) => {
+                let str_length: usize = std::str::from_utf8(&rest[..i]).unwrap().parse().unwrap(); //this gives us the length of the string
+                let skipped = i + 2;
+
+                let str_line = &rest[skipped..];
+                let line = &str_line[..str_length];
+                let consumed = skipped + str_length + start;
+                return Ok(Some((Value::RdbFile(Vec::from(line)), consumed)));
+            }
+        }
+    }
+
     //for example: *1\r\n$4\r\nPING\r\n
     fn decode_array(buf: &[u8], start: usize) -> Result<Option<(Value, usize)>, DecodeError> {
         let rest = &buf[start..];
@@ -151,59 +168,10 @@ impl Value {
     }
 }
 
-#[derive(Debug)]
-pub enum Command {
-    Ping,
-    Echo(Vec<u8>),
-    Unsupported,
-    Set(Vec<Value>),
-    Get(Vec<Value>),
-    Info(InfoParams),
-    ReplConf,
-    Psync(Vec<u8>, i32),
-}
-
-#[derive(Debug)]
-pub enum InfoParams {
-    Replication,
-    UnsupportedInfoArg,
-}
-
-impl InfoParams {}
-
-impl Command {
-    pub fn try_from(value: &Value) -> Command {
-        let Value::Arrays(items) = value else {
-            return Command::Unsupported;
-        };
-        let [Value::BulkString(command), args @ ..] = items.as_slice() else {
-            return Command::Unsupported;
-        };
-
-        match (command.to_ascii_uppercase().as_slice(), args) {
-            (b"PING", []) => Command::Ping,
-            (b"INFO", [Value::BulkString(arg)]) => match arg.to_ascii_uppercase().as_slice() {
-                b"REPLICATION" => Command::Info(Replication),
-                _ => Command::Info(UnsupportedInfoArg),
-            },
-            (b"PSYNC", [Value::BulkString(replication_id), Value::BulkString(offset)]) => {
-                Command::Psync(
-                    replication_id.to_vec(),
-                    std::str::from_utf8(offset).unwrap().parse().unwrap(),
-                )
-            }
-            (b"REPLCONF", [_args @ ..]) => ReplConf,
-            (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
-            (b"SET", [args @ ..]) => Command::Set(args.to_vec()),
-            (b"GET", [args @ ..]) => Command::Get(args.to_vec()),
-            _ => Command::Unsupported,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants;
 
     // TODO: e.g. decode(b"+PONG\r\n"), decode of a partial buffer, encode round-trip.
 
@@ -218,5 +186,35 @@ mod tests {
         println!("Encoded value: {:?}", std::str::from_utf8(&buf));
 
         assert_eq!(Value::decode(input), Ok(Some((expected, input.len()))));
+    }
+
+    #[test]
+    fn decode_rdb_string() {
+        let mut scratch: Vec<u8> = Vec::new();
+        Value::RdbFile(Vec::from("foobar"))
+            .encode(&mut scratch)
+            .expect("Failed to encode RDB file");
+
+        Value::SimpleString(Vec::from("OK"))
+            .encode(&mut scratch)
+            .expect("Failed to encode RDB file");
+
+        if let Some((value, consumed)) =
+            Value::decode_rdb_string(&scratch, 1).expect("Error decoding RDB string")
+        {
+            assert_eq!(value, Value::RdbFile(Vec::from("foobar")));
+            scratch.drain(..consumed);
+        } else {
+            panic!("decode for RDB string failed") //maybe not the most idiomatic way to assert a None type
+        }
+
+        if let Some((value, consumed)) =
+            Value::decode(&scratch).expect("Error decoding simple string after RDB")
+        {
+            assert_eq!(value, Value::SimpleString(Vec::from("OK")));
+            scratch.drain(..consumed);
+        } else {
+            panic!("decode for RDB string failed") //maybe not the most idiomatic way to assert a None type
+        }
     }
 }

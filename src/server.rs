@@ -1,15 +1,20 @@
+use crate::command;
+use crate::command::Command;
 use crate::constants;
 use crate::db::{Db, Entry};
-use crate::resp::{Command, InfoParams, Value};
+use crate::resp::Value;
 use crate::{resp, server};
 
-use base64::prelude::*;
 use clap::Parser;
 use std::io;
 use std::io::Error;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::error::SendError;
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -18,6 +23,7 @@ pub struct Context {
     pub args: Option<Args>,
     pub db_handle: Db,
     pub server_info: ServerInfo,
+    pub replicas: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
 }
 
 impl Context {
@@ -26,6 +32,7 @@ impl Context {
             db_handle: Db::new(),
             args: None,
             server_info: ServerInfo::new(),
+            replicas: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -34,7 +41,25 @@ impl Context {
             db_handle: Db::new(),
             args: Some(args.clone()), //can we remove this copy?
             server_info: ServerInfo::with_args(&args),
+            replicas: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn add_replica(&self, tx: mpsc::UnboundedSender<Value>) {
+        match self.server_info.role {
+            ServerRole::REPLICA => {}
+            ServerRole::MASTER => {
+                //TODO: append replica information here
+                self.replicas.lock().unwrap().push(tx);
+            }
+        }
+    }
+
+    pub fn propagate(&self, value: Value) {
+        self.replicas
+            .lock()
+            .unwrap()
+            .retain(|tx| tx.send(value.clone()).is_ok());
     }
 }
 
@@ -176,120 +201,41 @@ async fn send(
     Ok(())
 }
 
-pub async fn handle_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
-    let mut read_buf = [0u8; 1024];
-    let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut replies: Vec<Value> = Vec::new();
-    loop {
-        let n = conn.read(&mut read_buf).await?;
-        if (n == 0) {
-            break;
-        }
-        debug!(
-            "Client Sent Bytes: {:?}",
-            String::from_utf8(Vec::from(&read_buf[..n]))
-        );
-        let consumed = handle_request(ctx, &read_buf[..n], &mut replies);
-        send(&mut conn, &mut write_buf, replies.as_slice()).await?;
-        replies.clear(); //reuse the same response buffer
-    }
-    Ok(())
-}
-
 /// Decode one command from the front of `buf`, execute it, and return the reply
 /// plus how many bytes of `buf` the command used.
-fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> usize {
+/// TODO: error handling here
+fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize, bool) {
     match resp::Value::decode(buf) {
         Ok(Some((value, consumed))) => {
-            match Command::try_from(&value) {
-                Command::Ping => replies.push(Value::SimpleString(Vec::from("PONG"))),
-                Command::Echo(response) => replies.push(Value::BulkString(response)),
-                Command::Set(args) => {
-                    //revisit the way we handle this. We seem to clone quite a bit
-                    match args.as_slice() {
-                        [Value::BulkString(key), Value::BulkString(value)] => {
-                            if let Err(e) =
-                                ctx.db_handle.set(key.to_vec(), Entry::new(value.clone()))
-                            {
-                                error!("Error doing SET: {:?}", e);
-                            }
-                        }
-                        [
-                            Value::BulkString(key),
-                            Value::BulkString(value),
-                            Value::BulkString(expiry_unit),
-                            Value::BulkString(expiry_duration),
-                        ] => {
-                            let entry = Entry::new(value.clone());
-                            let expires_at: Instant = Instant::now();
-                            let expiry_duration: u64 = String::from_utf8(expiry_duration.clone())
-                                .unwrap()
-                                .parse()
-                                .unwrap_or(0); //we should probably throw this
-
-                            let expires_at: Instant = Instant::now()
-                                + match expiry_unit.to_ascii_uppercase().as_slice() {
-                                    b"EX" => Duration::from_secs(expiry_duration),
-                                    b"PX" => Duration::from_millis(expiry_duration),
-                                    _ => Duration::from_secs(0),
-                                };
-                            if let Err(e) = ctx
-                                .db_handle
-                                .set(key.to_vec(), Entry::with_expiry(value.clone(), expires_at))
-                            {
-                                error!("Error doing SET: {:?}", e);
-                            }
-                        }
-                        _ => {
-                            error!("SET did not receive enough args: {:?}", args);
-                        }
-                    }
-                    replies.push(Value::SimpleString(Vec::from("OK")));
-                }
-                Command::Get(args) => match args.as_slice() {
-                    [Value::BulkString(key)] => match ctx.db_handle.get(&key) {
-                        Ok(Some(value)) => replies.push(Value::BulkString(value.get().into())),
-                        Ok(None) => replies.push(Value::NullBulkString),
-                        Err(e) => {
-                            error!("Error doing GET: {:?}", e);
-                            replies.push(Value::SimpleString(Vec::from("error")));
-                        }
-                    },
-                    _ => {
-                        error!("GET did not receive enough args: {:?}", args);
-                        replies.push(Value::SimpleString(Vec::from("error")));
-                    }
-                },
-                Command::Info(arg_type) => match arg_type {
-                    InfoParams::Replication => {
-                        let server_info = &ctx.server_info;
-                        replies.push(server_info.encode());
-                    }
-                    _ => replies.push(Value::SimpleString(Vec::from("error"))),
-                },
-                Command::ReplConf => replies.push(Value::SimpleString(Vec::from("OK"))),
+            let cmd = Command::try_from(&value);
+            let should_forward = cmd.should_forward();
+            match cmd {
+                Command::Ping => command::handle_ping(replies),
+                Command::Echo(response) => command::handle_echo(replies, response),
+                Command::Set(args) => command::handle_set(ctx, replies, args),
+                Command::Get(args) => command::handle_get(ctx, replies, args),
+                Command::Info(arg_type) => command::handle_info(ctx, replies, arg_type),
+                Command::ReplConf => command::handle_replconf(replies),
                 Command::Psync(_, _) => {
-                    replies.push(Value::SimpleString(Vec::from(format!(
-                        "FULLRESYNC {} 0",
-                        ctx.server_info.master_replid
-                    ))));
-                    // Reply with a RDB file
-                    let rdb_file_bytes = BASE64_STANDARD.decode(constants::EMPTY_RDB_FILE).unwrap();
-                    replies.push(Value::RdbFile(rdb_file_bytes));
+                    command::handle_psync(ctx, replies);
+                    return (consumed, true);
                 }
-                Command::Unsupported => replies.push(Value::SimpleString(Vec::from("error"))),
+                Command::Unsupported => command::handle_unsupported(replies),
             }
-            consumed
+            if should_forward {
+                ctx.propagate(value);
+            }
+
+            (consumed, false)
         }
         Ok(None) => {
             //incomplete, needs more bytes
-            replies.push(Value::SimpleString(Vec::from("error")));
-            buf.len()
+            (0, false)
         }
         Err(e) => {
-            eprintln!("error decoding the buffer: {:?} {:?}", buf, e);
-            replies.push(Value::SimpleString(Vec::from("error")));
-            buf.len()
+            error!("error decoding the buffer: {:?} {:?}", buf, e);
+            //replies.push(Value::SimpleString(Vec::from("error")));
+            (buf.len(), false)
         }
     }
 }
@@ -310,13 +256,74 @@ pub async fn init_server() -> Result<(Context, TcpListener), Box<dyn std::error:
     info!("Listening on port {}\n", ctx.args.as_ref().unwrap().port);
 
     match server_info.role {
-        ServerRole::REPLICA => try_replica_master_handshake(&ctx).await?,
+        ServerRole::REPLICA => {
+            let mut ctx_handle = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server::handle_replica_master_connection(&mut ctx_handle).await {
+                    eprintln!("connection error: {e}");
+                }
+            });
+        }
         _ => {}
     }
+
     Ok((ctx, listener))
 }
 
-async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn handle_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
+    let mut read_buf: Vec<u8> = Vec::new();
+    let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut replies: Vec<Value> = Vec::new();
+
+    loop {
+        let n = conn.read_buf(&mut read_buf).await?;
+        if (n == 0) {
+            break;
+        }
+        debug!("Client Sent Bytes: {:?}", read_buf.escape_ascii());
+
+        let mut is_replica_master_connected = false;
+        loop {
+            let (consumed, is_master_connected) = handle_request(ctx, &read_buf, &mut replies);
+            if (consumed == 0) {
+                break;
+            }
+            read_buf.drain(..consumed);
+            is_replica_master_connected |= is_master_connected;
+        }
+
+        let replica_rx = if is_replica_master_connected {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            ctx.add_replica(tx);
+            Some(rx)
+        } else {
+            None
+        };
+
+        send(&mut conn, &mut write_buf, replies.as_slice()).await?;
+        replies.clear(); //reuse the same response buffer
+
+        if let Some(rx) = replica_rx {
+            forward_to_replica(&mut conn, &mut write_buf, rx).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn forward_to_replica(
+    conn: &mut TcpStream,
+    mut write_buf: &mut Vec<u8>,
+    mut rx: UnboundedReceiver<Value>,
+) -> Result<(), Error> {
+    while let Some(val) = rx.recv().await {
+        val.encode(&mut write_buf)?;
+        conn.write_all(&write_buf).await?;
+        write_buf.clear();
+    }
+    Ok(())
+}
+
+async fn handle_replica_master_connection(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
     let server_info = &ctx.server_info;
     let master_host = server_info.master_host.as_ref().unwrap();
     let master_port = server_info.master_port.as_ref().unwrap();
@@ -325,10 +332,21 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
 
     let socket = TcpSocket::new_v4()?;
     let mut stream = socket.connect(addr).await?;
-    let mut read_buf = [0u8; 1024];
+    let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut replies = Vec::new(); //reuses across each request
 
+    handshake(ctx, server_info, &mut stream, &mut read_buf, &mut write_buf).await?;
+
+    Ok(())
+}
+
+async fn handshake(
+    ctx: &Context,
+    server_info: &ServerInfo,
+    mut stream: &mut TcpStream,
+    mut read_buf: &mut Vec<u8>,
+    mut write_buf: &mut Vec<u8>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // handshake-1
     let request = [Value::Arrays(Vec::from([Value::BulkString(Vec::from(
         "PING",
@@ -336,8 +354,7 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     send(&mut stream, &mut write_buf, &request).await?;
 
     //wait for response-1
-    read(ctx, &mut stream, &mut read_buf, &mut replies).await?; // PONG
-    replies.clear();
+    let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // PONG
 
     // handshake-2a
     let request = [Value::Arrays(Vec::from([
@@ -348,8 +365,7 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     send(&mut stream, &mut write_buf, &request).await?;
 
     //wait for response-2a
-    read(ctx, &mut stream, &mut read_buf, &mut replies).await?; // OK
-    replies.clear();
+    let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // OK
 
     // handshake-2b
     let request = [Value::Arrays(Vec::from([
@@ -360,8 +376,7 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     send(&mut stream, &mut write_buf, &request).await?;
 
     //wait for response-2b
-    read(ctx, &mut stream, &mut read_buf, &mut replies).await?; // OK
-    replies.clear();
+    let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // OK
 
     // handshake-3
     let request = [Value::Arrays(Vec::from([
@@ -372,30 +387,62 @@ async fn try_replica_master_handshake(ctx: &Context) -> Result<(), Box<dyn std::
     send(&mut stream, &mut write_buf, &request).await?;
 
     //wait for response-3
-    read(ctx, &mut stream, &mut read_buf, &mut replies).await?; // FULLRESYNC
+    let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?;
+    let _reply = read_rdb(ctx, &mut stream, &mut read_buf).await?;
     Ok(())
 }
 
-async fn read(
-    ctx: &Context,
+async fn read_reply(
+    _ctx: &Context,
     stream: &mut TcpStream,
-    read_buf: &mut [u8; 1024],
-    replies: &mut Vec<Value>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let n = stream.read(read_buf).await?;
-    let read_buf_view = &read_buf[..n];
-    let mut pos = 0;
+    read_buf: &mut Vec<u8>,
+) -> io::Result<Value> {
+    loop {
+        debug!(
+            "response from master on handshake: {:?}",
+            read_buf.escape_ascii(),
+        );
 
-    debug!(
-        "response from master on handshake: {:?}",
-        std::str::from_utf8(&read_buf[..n]),
-    );
+        match Value::decode(&read_buf) {
+            Ok(Some((request, consumed))) => {
+                read_buf.drain(..consumed);
+                return Ok(request);
+            }
+            Ok(None) => {}
+            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))),
+        }
 
-    while pos < n {
-        let consumed = handle_request(ctx, &read_buf_view[pos..n], replies);
-        pos += consumed;
+        if stream.read_buf(read_buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
     }
-    Ok(())
+}
+
+async fn read_rdb(
+    _ctx: &Context,
+    stream: &mut TcpStream,
+    read_buf: &mut Vec<u8>,
+) -> io::Result<Value> {
+    loop {
+        debug!(
+            "response from master on handshake: {:?}",
+            read_buf.escape_ascii(),
+        );
+
+        //read the rdb string after the $ prefix, similar to pos+1
+        match Value::decode_rdb_string(&read_buf, 1) {
+            Ok(Some((request, consumed))) => {
+                read_buf.drain(..consumed);
+                return Ok(request);
+            }
+            Ok(None) => {}
+            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))),
+        }
+
+        if stream.read_buf(read_buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -410,7 +457,7 @@ mod tests {
         let mut replies = Vec::new();
 
         // First command.
-        let consumed = handle_request(&ctx, &input[pos..], &mut replies);
+        let (consumed, _) = handle_request(&ctx, &input[pos..], &mut replies);
         assert_eq!(
             *replies.get(0).unwrap(),
             Value::SimpleString(Vec::from("PONG"))
@@ -418,7 +465,7 @@ mod tests {
         assert_eq!(consumed, 14);
         pos += consumed;
 
-        let consumed = handle_request(&ctx, &input[pos..], &mut replies);
+        let (consumed, _) = handle_request(&ctx, &input[pos..], &mut replies);
         assert_eq!(
             *replies.get(0).unwrap(),
             Value::SimpleString(Vec::from("PONG"))
