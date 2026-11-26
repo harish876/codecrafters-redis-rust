@@ -337,6 +337,23 @@ async fn handle_replica_master_connection(ctx: &Context) -> Result<(), Box<dyn s
 
     handshake(ctx, server_info, &mut stream, &mut read_buf, &mut write_buf).await?;
 
+    let mut replies: Vec<Value> = Vec::new();
+    loop {
+        // process whatever is already buffered: commands may have arrived together with the RDB
+        loop {
+            let (consumed, _) = handle_request(ctx, &read_buf, &mut replies);
+            if consumed == 0 {
+                break;
+            }
+            read_buf.drain(..consumed);
+        }
+        replies.clear(); // don't reply to the master
+
+        if stream.read_buf(&mut read_buf).await? == 0 {
+            return Ok(()); // master closed the connection
+        }
+    }
+
     Ok(())
 }
 

@@ -74,6 +74,10 @@ impl Value {
                 let skipped = i + 2;
 
                 let str_line = &rest[skipped..];
+                // content + trailing "\r\n" not fully arrived yet: wait for more bytes
+                if str_line.len() < str_length + 2 {
+                    return Ok(None);
+                }
                 let line = &str_line[..str_length];
                 let consumed = skipped + str_length + 2; //we are at the \r in \r\n
                 return Ok(Some((Value::BulkString(Vec::from(line)), consumed)));
@@ -94,6 +98,10 @@ impl Value {
                 let skipped = i + 2;
 
                 let str_line = &rest[skipped..];
+                // RDB content not fully arrived yet: wait for more bytes
+                if str_line.len() < str_length {
+                    return Ok(None);
+                }
                 let line = &str_line[..str_length];
                 let consumed = skipped + str_length + start;
                 return Ok(Some((Value::RdbFile(Vec::from(line)), consumed)));
@@ -172,6 +180,21 @@ impl Value {
 mod tests {
     use super::*;
     use crate::constants;
+
+    #[test]
+    fn partial_bulk_string_is_incomplete_not_a_panic() {
+        assert_eq!(Value::decode(b"$5\r\nhel"), Ok(None)); // content cut off
+        assert_eq!(Value::decode(b"$5\r\nhello"), Ok(None)); // trailing \r\n not here yet
+        assert_eq!(
+            Value::decode(b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\n12"),
+            Ok(None) // last element cut off inside an array
+        );
+    }
+
+    #[test]
+    fn partial_rdb_is_incomplete_not_a_panic() {
+        assert_eq!(Value::decode_rdb_string(b"$6\r\nfoo", 1), Ok(None));
+    }
 
     // TODO: e.g. decode(b"+PONG\r\n"), decode of a partial buffer, encode round-trip.
 
