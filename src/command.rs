@@ -2,6 +2,7 @@ use crate::constants;
 use crate::db::Entry;
 use crate::resp::Value;
 use crate::server::Context;
+use std::ascii::AsciiExt;
 
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::*;
@@ -15,18 +16,26 @@ pub enum Command {
     Unsupported,
     Set(Vec<Value>),
     Get(Vec<Value>),
-    Info(InfoParams),
-    ReplConf,
+    Info(InfoCommand),
+    ReplConf(ReplConfCommand),
     Psync(Vec<u8>, i32),
 }
 
 #[derive(Debug)]
-pub enum InfoParams {
+pub enum ReplConfCommand {
+    GetAck(Vec<u8>),
+    Monitoring(Vec<u8>),
+    Capa(Vec<u8>),
+    Unsupported,
+}
+
+#[derive(Debug)]
+pub enum InfoCommand {
     Replication,
     UnsupportedInfoArg,
 }
 
-impl InfoParams {}
+impl InfoCommand {}
 
 impl Command {
     pub fn try_from(value: &Value) -> Command {
@@ -40,8 +49,8 @@ impl Command {
         match (command.to_ascii_uppercase().as_slice(), args) {
             (b"PING", []) => Command::Ping,
             (b"INFO", [Value::BulkString(arg)]) => match arg.to_ascii_uppercase().as_slice() {
-                b"REPLICATION" => Command::Info(InfoParams::Replication),
-                _ => Command::Info(InfoParams::UnsupportedInfoArg),
+                b"REPLICATION" => Command::Info(InfoCommand::Replication),
+                _ => Command::Info(InfoCommand::UnsupportedInfoArg),
             },
             (b"PSYNC", [Value::BulkString(replication_id), Value::BulkString(offset)]) => {
                 Command::Psync(
@@ -49,7 +58,16 @@ impl Command {
                     std::str::from_utf8(offset).unwrap().parse().unwrap(),
                 )
             }
-            (b"REPLCONF", [_args @ ..]) => Command::ReplConf,
+            (b"REPLCONF", [Value::BulkString(cmd), Value::BulkString(arg)]) => {
+                match cmd.to_ascii_uppercase().as_slice() {
+                    b"LISTENING-PORT" => {
+                        Command::ReplConf(ReplConfCommand::Monitoring(arg.clone()))
+                    }
+                    b"CAPA" => Command::ReplConf(ReplConfCommand::Capa(arg.clone())),
+                    b"GETACK" => Command::ReplConf(ReplConfCommand::GetAck(arg.clone())),
+                    _ => Command::Unsupported,
+                }
+            }
             (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
             (b"SET", [args @ ..]) => Command::Set(args.to_vec()),
             (b"GET", [args @ ..]) => Command::Get(args.to_vec()),
@@ -130,9 +148,9 @@ pub fn handle_get(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
     }
 }
 
-pub fn handle_info(ctx: &Context, replies: &mut Vec<Value>, arg_type: InfoParams) {
+pub fn handle_info(ctx: &Context, replies: &mut Vec<Value>, arg_type: InfoCommand) {
     match arg_type {
-        InfoParams::Replication => {
+        InfoCommand::Replication => {
             let server_info = &ctx.server_info;
             replies.push(server_info.encode());
         }
@@ -140,8 +158,15 @@ pub fn handle_info(ctx: &Context, replies: &mut Vec<Value>, arg_type: InfoParams
     }
 }
 
-pub fn handle_replconf(replies: &mut Vec<Value>) {
-    replies.push(Value::SimpleString(Vec::from("OK")))
+pub fn handle_replconf(cmd: &ReplConfCommand, replies: &mut Vec<Value>) {
+    match cmd {
+        ReplConfCommand::GetAck(_) => replies.push(Value::Arrays(Vec::from([
+            Value::BulkString(Vec::from("REPLCONF")),
+            Value::BulkString(Vec::from("ACK")),
+            Value::BulkString(Vec::from("0")),
+        ]))),
+        _ => replies.push(Value::SimpleString(Vec::from("OK"))),
+    }
 }
 
 pub fn handle_unsupported(replies: &mut Vec<Value>) {

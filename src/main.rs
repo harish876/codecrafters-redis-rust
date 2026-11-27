@@ -16,15 +16,6 @@ use tokio::net::TcpStream;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (ctx, listener) = server::init_server().await?;
-
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut ctx_handle = ctx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = server::handle_connection(&mut ctx_handle, &mut stream).await {
-                eprintln!("connection error: {e}");
-            }
-        });
-    }
+    server::init_server().await?;
+    Ok(())
 }

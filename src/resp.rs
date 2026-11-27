@@ -4,7 +4,7 @@
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 use crate::resp::Value::SimpleString;
 use crate::{Args, Context};
-use std::cmp::{PartialEq, max};
+use std::cmp::{PartialEq, max, min};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use tracing::{debug, info};
@@ -85,11 +85,15 @@ impl Value {
         }
     }
 
-    pub fn decode_rdb_string(
-        buf: &[u8],
-        start: usize,
-    ) -> Result<Option<(Value, usize)>, DecodeError> {
-        assert_eq!(start, 1); // something is wrong if we ever pass something other than 1
+    pub fn decode_rdb_string(buf: &[u8]) -> Result<Option<(Value, usize)>, DecodeError> {
+        if buf.len() == 0 {
+            return Ok(None);
+        }
+
+        //$88\r\nRED
+        //    |
+
+        let start: usize = 1;
         let rest = &buf[start..]; // we are looking at the buffer from the start offset, but we haven't skipped the $
         match rest.windows(2).position(|w| w == b"\r\n") {
             None => Ok(None),
@@ -100,7 +104,7 @@ impl Value {
                 let str_line = &rest[skipped..];
                 // RDB content not fully arrived yet: wait for more bytes
                 if str_line.len() < str_length {
-                    return Ok(None);
+                    return Ok(None); //this covers the case where more bytes are needed
                 }
                 let line = &str_line[..str_length];
                 let consumed = skipped + str_length + start;
@@ -193,7 +197,7 @@ mod tests {
 
     #[test]
     fn partial_rdb_is_incomplete_not_a_panic() {
-        assert_eq!(Value::decode_rdb_string(b"$6\r\nfoo", 1), Ok(None));
+        assert_eq!(Value::decode_rdb_string(b"$6\r\nfoo"), Ok(None));
     }
 
     // TODO: e.g. decode(b"+PONG\r\n"), decode of a partial buffer, encode round-trip.
@@ -223,7 +227,7 @@ mod tests {
             .expect("Failed to encode RDB file");
 
         if let Some((value, consumed)) =
-            Value::decode_rdb_string(&scratch, 1).expect("Error decoding RDB string")
+            Value::decode_rdb_string(&scratch).expect("Error decoding RDB string")
         {
             assert_eq!(value, Value::RdbFile(Vec::from("foobar")));
             scratch.drain(..consumed);

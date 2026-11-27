@@ -215,7 +215,7 @@ fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize
                 Command::Set(args) => command::handle_set(ctx, replies, args),
                 Command::Get(args) => command::handle_get(ctx, replies, args),
                 Command::Info(arg_type) => command::handle_info(ctx, replies, arg_type),
-                Command::ReplConf => command::handle_replconf(replies),
+                Command::ReplConf(cmd) => command::handle_replconf(&cmd, replies),
                 Command::Psync(_, _) => {
                     command::handle_psync(ctx, replies);
                     return (consumed, true);
@@ -240,7 +240,7 @@ fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize
     }
 }
 
-pub async fn init_server() -> Result<(Context, TcpListener), Box<dyn std::error::Error>> {
+pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug")),
@@ -259,18 +259,26 @@ pub async fn init_server() -> Result<(Context, TcpListener), Box<dyn std::error:
         ServerRole::REPLICA => {
             let mut ctx_handle = ctx.clone();
             tokio::spawn(async move {
-                if let Err(e) = server::handle_replica_master_connection(&mut ctx_handle).await {
-                    eprintln!("connection error: {e}");
+                if let Err(e) = server::establish_and_serve_master_connection(&mut ctx_handle).await
+                {
+                    eprintln!("connection error at replica: {e}");
                 }
             });
         }
-        _ => {}
+        ServerRole::MASTER => {}
     }
-
-    Ok((ctx, listener))
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut ctx_handle = ctx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = server::serve_client_connection(&mut ctx_handle, &mut stream).await {
+                eprintln!("connection error: {e}");
+            }
+        });
+    }
 }
 
-pub async fn handle_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
+pub async fn serve_client_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut replies: Vec<Value> = Vec::new();
@@ -323,7 +331,9 @@ async fn forward_to_replica(
     Ok(())
 }
 
-async fn handle_replica_master_connection(ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
+async fn establish_and_serve_master_connection(
+    ctx: &Context,
+) -> Result<(), Box<dyn std::error::Error>> {
     let server_info = &ctx.server_info;
     let master_host = server_info.master_host.as_ref().unwrap();
     let master_port = server_info.master_port.as_ref().unwrap();
@@ -337,16 +347,21 @@ async fn handle_replica_master_connection(ctx: &Context) -> Result<(), Box<dyn s
 
     handshake(ctx, server_info, &mut stream, &mut read_buf, &mut write_buf).await?;
 
+    //listening for messages from master here
     let mut replies: Vec<Value> = Vec::new();
     loop {
-        // process whatever is already buffered: commands may have arrived together with the RDB
         loop {
             let (consumed, _) = handle_request(ctx, &read_buf, &mut replies);
             if consumed == 0 {
                 break;
             }
+            debug!(
+                "request from master on handle_replica_master_connection: {:?}",
+                std::str::from_utf8(&read_buf)
+            ); //converting to utf8 here is wrong
             read_buf.drain(..consumed);
         }
+        send(&mut stream, &mut write_buf, &replies).await?;
         replies.clear(); // don't reply to the master
 
         if stream.read_buf(&mut read_buf).await? == 0 {
@@ -416,8 +431,8 @@ async fn read_reply(
 ) -> io::Result<Value> {
     loop {
         debug!(
-            "response from master on handshake: {:?}",
-            read_buf.escape_ascii(),
+            "response from master on handshake read_reply: {:?}",
+            std::str::from_utf8(read_buf),
         );
 
         match Value::decode(&read_buf) {
@@ -442,17 +457,24 @@ async fn read_rdb(
 ) -> io::Result<Value> {
     loop {
         debug!(
-            "response from master on handshake: {:?}",
-            read_buf.escape_ascii(),
+            "response length from master on handshake read_reply: {}",
+            read_buf.len(),
         );
-
         //read the rdb string after the $ prefix, similar to pos+1
-        match Value::decode_rdb_string(&read_buf, 1) {
+        match Value::decode_rdb_string(&read_buf) {
             Ok(Some((request, consumed))) => {
                 read_buf.drain(..consumed);
-                return Ok(request);
+
+                let mut scratch: Vec<u8> = Vec::new();
+                request.encode(&mut scratch)?;
+                debug!("Request at reply_rdb: {:?} {}", scratch, scratch.len());
+                scratch.clear();
+
+                return Ok(request); //read till a valid reply pattern right
             }
-            Ok(None) => {}
+            Ok(None) => {
+                debug!("Skipping since we dont have enough bytes");
+            }
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))),
         }
 
