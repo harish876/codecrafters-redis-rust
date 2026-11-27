@@ -1,13 +1,13 @@
 use crate::constants;
 use crate::db::Entry;
 use crate::resp::Value;
-use crate::server::Context;
-use std::ascii::AsciiExt;
-
+use crate::server::{Context, Role};
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::*;
+use std::ascii::AsciiExt;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tracing::error;
+use tracing::{debug, error};
 
 #[derive(Debug)]
 pub enum Command {
@@ -82,8 +82,10 @@ impl Command {
         }
     }
 }
-pub fn handle_ping(replies: &mut Vec<Value>) {
-    replies.push(Value::SimpleString(Vec::from("PONG")))
+pub fn handle_ping(ctx: &Context, replies: &mut Vec<Value>) {
+    if (!ctx.is_replica()) {
+        replies.push(Value::SimpleString(Vec::from("PONG")));
+    }
 }
 
 pub fn handle_echo(replies: &mut Vec<Value>, response: Vec<u8>) {
@@ -128,7 +130,9 @@ pub fn handle_set(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
             error!("SET did not receive enough args: {:?}", args);
         }
     }
-    replies.push(Value::SimpleString(Vec::from("OK")));
+    if (!ctx.is_replica()) {
+        replies.push(Value::SimpleString(Vec::from("OK")));
+    }
 }
 
 pub fn handle_get(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
@@ -158,14 +162,22 @@ pub fn handle_info(ctx: &Context, replies: &mut Vec<Value>, arg_type: InfoComman
     }
 }
 
-pub fn handle_replconf(cmd: &ReplConfCommand, replies: &mut Vec<Value>) {
-    match cmd {
-        ReplConfCommand::GetAck(_) => replies.push(Value::Arrays(Vec::from([
-            Value::BulkString(Vec::from("REPLCONF")),
-            Value::BulkString(Vec::from("ACK")),
-            Value::BulkString(Vec::from("0")),
-        ]))),
-        _ => replies.push(Value::SimpleString(Vec::from("OK"))),
+pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<Value>) {
+    if (ctx.is_replica()) {
+        let offset = ctx.repl_offset.load(Ordering::SeqCst);
+        match cmd {
+            ReplConfCommand::GetAck(_arg) => {
+                replies.push(Value::Arrays(Vec::from([
+                    Value::BulkString(Vec::from("REPLCONF")),
+                    Value::BulkString(Vec::from("ACK")),
+                    Value::BulkString(offset.to_string().into_bytes()),
+                ])));
+            }
+            _ => replies.push(Value::SimpleString(Vec::from("OK"))),
+        }
+    } else {
+        debug!("REPLCONF handled by the master");
+        replies.push(Value::SimpleString(Vec::from("OK")));
     }
 }
 

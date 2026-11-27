@@ -8,6 +8,7 @@ use crate::{resp, server};
 use clap::Parser;
 use std::io;
 use std::io::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +25,8 @@ pub struct Context {
     pub db_handle: Db,
     pub server_info: ServerInfo,
     pub replicas: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
+
+    pub repl_offset: Arc<AtomicUsize>, //only used by replica
 }
 
 impl Context {
@@ -33,6 +36,7 @@ impl Context {
             args: None,
             server_info: ServerInfo::new(),
             replicas: Arc::new(Mutex::new(Vec::new())),
+            repl_offset: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -42,13 +46,14 @@ impl Context {
             args: Some(args.clone()), //can we remove this copy?
             server_info: ServerInfo::with_args(&args),
             replicas: Arc::new(Mutex::new(Vec::new())),
+            repl_offset: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn add_replica(&self, tx: mpsc::UnboundedSender<Value>) {
         match self.server_info.role {
-            ServerRole::REPLICA => {}
-            ServerRole::MASTER => {
+            Role::Replica { .. } => {}
+            Role::Master => {
                 //TODO: append replica information here
                 self.replicas.lock().unwrap().push(tx);
             }
@@ -61,13 +66,17 @@ impl Context {
             .unwrap()
             .retain(|tx| tx.send(value.clone()).is_ok());
     }
+
+    pub fn is_replica(&self) -> bool {
+        matches!(self.server_info.role, Role::Replica { .. })
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
 #[command(version, about)]
 pub struct Args {
     #[arg(short, long, default_value_t = 6379)]
-    pub port: usize,
+    pub port: u16,
 
     #[arg(short, long, default_value = "master")]
     pub replicaof: String,
@@ -76,110 +85,94 @@ pub struct Args {
     pub verbose: bool,
 }
 
-#[derive(Clone)]
-pub enum ServerRole {
-    MASTER,
-    REPLICA,
-}
+/// Static, per-process server configuration. Built once at startup, never mutated.
 #[derive(Clone)]
 pub struct ServerInfo {
-    pub role: ServerRole,
+    pub port: u16,
     pub master_replid: String,
     pub master_repl_offset: usize,
-    pub port: usize,
+    pub role: Role,
+}
 
-    //If the instance is a replica, these additional fields are provided:
-    pub master_host: Option<String>,
-    pub master_port: Option<usize>,
+/// What this server is. Replica-only data lives inside the `Replica` variant,
+/// so it can only be reached after checking the role.
+#[derive(Clone)]
+pub enum Role {
+    Master,
+    Replica {
+        master_host: String,
+        master_port: u16,
+    },
 }
 
 impl ServerInfo {
     pub fn new() -> Self {
-        return ServerInfo {
-            role: ServerRole::MASTER,
-            master_replid: constants::MASTER_REPLID.parse().unwrap(),
-            master_repl_offset: 0,
+        ServerInfo {
             port: 6379,
-
-            master_host: None,
-            master_port: None,
-        };
+            master_replid: constants::MASTER_REPLID.to_string(),
+            master_repl_offset: 0,
+            role: Role::Master,
+        }
     }
 
     pub fn with_args(args: &Args) -> ServerInfo {
         let role = match args.replicaof.to_ascii_uppercase().as_str() {
-            "MASTER" => ServerRole::MASTER,
-            _ => ServerRole::REPLICA,
+            "MASTER" => Role::Master,
+            //replicaof recieves a "host port" arg line
+            _ => Role::replica_from_arg(&args.replicaof)
+                .expect("--replicaof must be \"<host> <port>\""),
         };
-
-        let mut server_info = ServerInfo {
-            role,
-            master_replid: constants::MASTER_REPLID.parse().unwrap(),
-            master_repl_offset: 0,
+        ServerInfo {
             port: args.port,
-
-            master_host: None,
-            master_port: None,
-        };
-
-        server_info.try_add_replica_fields(args);
-        return server_info;
-    }
-
-    fn try_add_replica_fields(&mut self, args: &Args) -> &mut ServerInfo {
-        return match self.role {
-            ServerRole::MASTER => self,
-            ServerRole::REPLICA => {
-                let replicaof = &args.replicaof;
-                let iter: Vec<_> = replicaof.split(" ").collect();
-
-                match iter.as_slice() {
-                    [master_host, master_port] => {
-                        let master_port: usize = std::str::from_utf8(master_port.as_ref())
-                            .unwrap()
-                            .parse()
-                            .unwrap_or_default();
-
-                        if (*master_host == "localhost") {
-                            self.master_host = Some("127.0.0.1".parse().unwrap());
-                        } else {
-                            self.master_host = Some(master_host.parse().unwrap());
-                        }
-                        self.master_port = Some(master_port);
-                    }
-                    _ => {}
-                }
-                self
-            }
-        };
+            master_replid: constants::MASTER_REPLID.to_string(),
+            master_repl_offset: 0,
+            role,
+        }
     }
 
     pub fn encode(&self) -> Value {
-        let encoded_role: String = match self.role {
-            ServerRole::MASTER => "master".parse().unwrap(),
-            ServerRole::REPLICA => "slave".parse().unwrap(),
+        let role = match self.role {
+            Role::Master => "master",
+            Role::Replica { .. } => "slave",
         };
-
         let mut response = format!(
             "role:{}\nmaster_replid:{}\nmaster_repl_offset:{}",
-            encoded_role, self.master_replid, self.master_repl_offset
+            role, self.master_replid, self.master_repl_offset
         );
-
-        match self.role {
-            //todo: extract to a helper
-            ServerRole::REPLICA => {
-                if let Some(master_host) = self.master_host.as_ref() {
-                    response = format!("{}\nmaster_host:{}", response, master_host);
-                }
-
-                if let Some(master_port) = self.master_port.as_ref() {
-                    response = format!("{}\nmaster_port:{}", response, master_port);
-                }
-            }
-            _ => {}
+        if let Role::Replica {
+            master_host,
+            master_port,
+            ..
+        } = &self.role
+        {
+            response = format!(
+                "{}\nmaster_host:{}\nmaster_port:{}",
+                response, master_host, master_port
+            );
         }
+        Value::BulkString(Vec::from(response))
+    }
+}
 
-        return Value::BulkString(Vec::from(response));
+impl Role {
+    /// Parse a `--replicaof "<host> <port>"` argument.
+    fn replica_from_arg(replicaof: &str) -> Option<Role> {
+        let parts: Vec<&str> = replicaof.split(' ').collect();
+        match parts.as_slice() {
+            [master_host, master_port] => {
+                let master_port: u16 = master_port.parse().unwrap_or_default();
+                let master_host = if *master_host == "localhost" {
+                    "127.0.0.1".to_string()
+                } else {
+                    master_host.to_string()
+                };
+                Some(Role::Replica {
+                    master_host,
+                    master_port,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -192,9 +185,13 @@ async fn send(
     conn: &mut TcpStream,
     mut write_buf: &mut Vec<u8>,
     replies: &[Value],
+    debug_response: bool,
 ) -> Result<(), Error> {
     for reply in replies {
         reply.encode(&mut write_buf)?;
+    }
+    if (debug_response) {
+        debug!("Debug Response: {:?}", std::str::from_utf8(&write_buf));
     }
     conn.write_all(&write_buf).await?;
     write_buf.clear();
@@ -210,17 +207,17 @@ fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize
             let cmd = Command::try_from(&value);
             let should_forward = cmd.should_forward();
             match cmd {
-                Command::Ping => command::handle_ping(replies),
+                Command::Ping => command::handle_ping(ctx, replies),
                 Command::Echo(response) => command::handle_echo(replies, response),
                 Command::Set(args) => command::handle_set(ctx, replies, args),
                 Command::Get(args) => command::handle_get(ctx, replies, args),
                 Command::Info(arg_type) => command::handle_info(ctx, replies, arg_type),
-                Command::ReplConf(cmd) => command::handle_replconf(&cmd, replies),
+                Command::ReplConf(cmd) => command::handle_replconf(ctx, &cmd, replies),
                 Command::Psync(_, _) => {
                     command::handle_psync(ctx, replies);
                     return (consumed, true);
                 }
-                Command::Unsupported => command::handle_unsupported(replies),
+                _ => command::handle_unsupported(replies),
             }
             if should_forward {
                 ctx.propagate(value);
@@ -239,7 +236,6 @@ fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize
         }
     }
 }
-
 pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -256,17 +252,20 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     info!("Listening on port {}\n", ctx.args.as_ref().unwrap().port);
 
     match server_info.role {
-        ServerRole::REPLICA => {
+        Role::Replica { .. } => {
             let mut ctx_handle = ctx.clone();
             tokio::spawn(async move {
+                //INTERNAL REPLICA<->MASTER INTERNAL CONNECTION
                 if let Err(e) = server::establish_and_serve_master_connection(&mut ctx_handle).await
                 {
                     eprintln!("connection error at replica: {e}");
                 }
             });
         }
-        ServerRole::MASTER => {}
+        Role::Master => {}
     }
+
+    //PUBLIC/PRIVATE INBOUND CONNECTIONS
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut ctx_handle = ctx.clone();
@@ -278,17 +277,44 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+pub fn is_internal_connection(ctx: &Context, conn: &TcpStream) -> bool {
+    let server_info = &ctx.server_info;
+    let peer_addr = conn.peer_addr().unwrap(); //this could throw
+
+    let peer_port = peer_addr.port();
+    let peer_host = peer_addr.ip().to_string();
+
+    match &server_info.role {
+        Role::Replica {
+            master_host,
+            master_port,
+            ..
+        } => {
+            return master_host == &peer_host && *master_port == peer_port;
+        }
+        _ => {}
+    }
+
+    return false;
+}
 pub async fn serve_client_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut replies: Vec<Value> = Vec::new();
+
+    let is_internal_connection = is_internal_connection(ctx, conn); //TODO use this for some logic splitting between external and internal cmds
+    debug!("Is Internal Connection: {}", is_internal_connection,);
 
     loop {
         let n = conn.read_buf(&mut read_buf).await?;
         if (n == 0) {
             break;
         }
-        debug!("Client Sent Bytes: {:?}", read_buf.escape_ascii());
+        debug!(
+            "{} Client Sent Bytes: {:?}",
+            is_internal_connection,
+            read_buf.escape_ascii()
+        );
 
         let mut is_replica_master_connected = false;
         loop {
@@ -308,7 +334,7 @@ pub async fn serve_client_connection(ctx: &Context, mut conn: &mut TcpStream) ->
             None
         };
 
-        send(&mut conn, &mut write_buf, replies.as_slice()).await?;
+        send(&mut conn, &mut write_buf, replies.as_slice(), false).await?;
         replies.clear(); //reuse the same response buffer
 
         if let Some(rx) = replica_rx {
@@ -335,41 +361,50 @@ async fn establish_and_serve_master_connection(
     ctx: &Context,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server_info = &ctx.server_info;
-    let master_host = server_info.master_host.as_ref().unwrap();
-    let master_port = server_info.master_port.as_ref().unwrap();
-    let addr = format!("{}:{}", master_host, master_port).parse()?;
-    debug!("Replica-Master handshake addr:{}", addr);
 
-    let socket = TcpSocket::new_v4()?;
-    let mut stream = socket.connect(addr).await?;
-    let mut read_buf: Vec<u8> = Vec::new();
-    let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
+    match &server_info.role {
+        Role::Master => Ok(()),
+        Role::Replica {
+            master_host,
+            master_port,
+            ..
+        } => {
+            let master_port = *master_port;
+            let addr = format!("{}:{}", master_host, master_port).parse()?;
+            debug!("Replica-Master handshake addr:{}", addr);
 
-    handshake(ctx, server_info, &mut stream, &mut read_buf, &mut write_buf).await?;
+            let socket = TcpSocket::new_v4()?;
+            let mut stream = socket.connect(addr).await?;
+            let mut read_buf: Vec<u8> = Vec::new();
+            let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
+            let mut read_offset = 0; //i think offset will go here
 
-    //listening for messages from master here
-    let mut replies: Vec<Value> = Vec::new();
-    loop {
-        loop {
-            let (consumed, _) = handle_request(ctx, &read_buf, &mut replies);
-            if consumed == 0 {
-                break;
+            handshake(ctx, server_info, &mut stream, &mut read_buf, &mut write_buf).await?;
+
+            //listening for messages from master here - INTERNAL_CONNECTION
+            let mut replies: Vec<Value> = Vec::new();
+            loop {
+                loop {
+                    let (consumed, _) = handle_request(ctx, &read_buf, &mut replies);
+                    if consumed == 0 {
+                        break;
+                    }
+                    ctx.repl_offset.fetch_add(consumed, Ordering::SeqCst);
+                    debug!(
+                        "request from master on handle_replica_master_connection: {:?}",
+                        std::str::from_utf8(&read_buf)
+                    );
+                    read_buf.drain(..consumed);
+                }
+                send(&mut stream, &mut write_buf, &replies, true).await?;
+                replies.clear();
+
+                if stream.read_buf(&mut read_buf).await? == 0 {
+                    return Ok(()); // master closed the connection
+                }
             }
-            debug!(
-                "request from master on handle_replica_master_connection: {:?}",
-                std::str::from_utf8(&read_buf)
-            ); //converting to utf8 here is wrong
-            read_buf.drain(..consumed);
-        }
-        send(&mut stream, &mut write_buf, &replies).await?;
-        replies.clear(); // don't reply to the master
-
-        if stream.read_buf(&mut read_buf).await? == 0 {
-            return Ok(()); // master closed the connection
         }
     }
-
-    Ok(())
 }
 
 async fn handshake(
@@ -383,7 +418,7 @@ async fn handshake(
     let request = [Value::Arrays(Vec::from([Value::BulkString(Vec::from(
         "PING",
     ))]))];
-    send(&mut stream, &mut write_buf, &request).await?;
+    send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-1
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // PONG
@@ -394,7 +429,7 @@ async fn handshake(
         Value::BulkString(Vec::from("listening-port")),
         Value::BulkString(Vec::from(server_info.port.to_string())),
     ]))];
-    send(&mut stream, &mut write_buf, &request).await?;
+    send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-2a
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // OK
@@ -405,7 +440,7 @@ async fn handshake(
         Value::BulkString(Vec::from("capa")),
         Value::BulkString(Vec::from("psync2")),
     ]))];
-    send(&mut stream, &mut write_buf, &request).await?;
+    send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-2b
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // OK
@@ -416,7 +451,7 @@ async fn handshake(
         Value::BulkString(Vec::from("?")),
         Value::BulkString(Vec::from("-1")),
     ]))];
-    send(&mut stream, &mut write_buf, &request).await?;
+    send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-3
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?;
@@ -467,7 +502,6 @@ async fn read_rdb(
 
                 let mut scratch: Vec<u8> = Vec::new();
                 request.encode(&mut scratch)?;
-                debug!("Request at reply_rdb: {:?} {}", scratch, scratch.len());
                 scratch.clear();
 
                 return Ok(request); //read till a valid reply pattern right
