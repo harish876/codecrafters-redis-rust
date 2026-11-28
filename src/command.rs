@@ -4,9 +4,9 @@ use crate::resp::Value;
 use crate::server::{Context, Role};
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::*;
-use std::ascii::AsciiExt;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tracing::{debug, error};
 
 #[derive(Debug)]
@@ -19,6 +19,10 @@ pub enum Command {
     Info(InfoCommand),
     ReplConf(ReplConfCommand),
     Psync(Vec<u8>, i32),
+    Wait {
+        num_replicas: usize,
+        timeout: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -27,6 +31,7 @@ pub enum ReplConfCommand {
     Monitoring(Vec<u8>),
     Capa(Vec<u8>),
     Unsupported,
+    Ack(usize),
 }
 
 #[derive(Debug)]
@@ -65,7 +70,19 @@ impl Command {
                     }
                     b"CAPA" => Command::ReplConf(ReplConfCommand::Capa(arg.clone())),
                     b"GETACK" => Command::ReplConf(ReplConfCommand::GetAck(arg.clone())),
+                    b"ACK" => {
+                        let offset: usize = std::str::from_utf8(arg).unwrap().parse().unwrap(); //todo: all these str to usize conversions are panicky
+                        Command::ReplConf(ReplConfCommand::Ack(offset))
+                    }
                     _ => Command::Unsupported,
+                }
+            }
+            (b"WAIT", [Value::BulkString(num_replicas), Value::BulkString(timeout)]) => {
+                Command::Wait {
+                    num_replicas: std::str::from_utf8(num_replicas).unwrap().parse().unwrap(),
+                    timeout: Duration::from_millis(
+                        std::str::from_utf8(timeout).unwrap().parse().unwrap(),
+                    ),
                 }
             }
             (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
@@ -75,7 +92,7 @@ impl Command {
         }
     }
 
-    pub fn should_forward(&self) -> bool {
+    pub fn is_write(&self) -> bool {
         match self {
             Command::Set(_) => true,
             _ => false,
@@ -176,7 +193,17 @@ pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<V
             _ => replies.push(Value::SimpleString(Vec::from("OK"))),
         }
     } else {
+        //right so here the master could see that the message is a ACK and notify the WAIT task
         debug!("REPLCONF handled by the master");
+        match cmd {
+            ReplConfCommand::Ack(offset) => {
+                let master_write_offset = ctx.master_write_offset.load(Ordering::SeqCst);
+                if *offset >= master_write_offset {
+                    ctx.wait_notifier.notify_waiters();
+                }
+            }
+            _ => {}
+        }
         replies.push(Value::SimpleString(Vec::from("OK")));
     }
 }
@@ -199,4 +226,39 @@ pub fn handle_psync(ctx: &Context, replies: &mut Vec<Value>) {
     // Reply with a RDB file
     let rdb_file_bytes = BASE64_STANDARD.decode(constants::EMPTY_RDB_FILE).unwrap();
     replies.push(Value::RdbFile(rdb_file_bytes));
+}
+
+pub async fn handle_wait(
+    ctx: &Context,
+    num_replicas: usize,
+    replies: &mut Vec<Value>,
+) -> JoinHandle<i64> {
+    //we should probably return the join handle for this
+    let ctx_handle = ctx.clone(); //this should use the same notifier reference
+    return tokio::spawn(async move {
+        let request = Value::Arrays(Vec::from([
+            Value::BulkString(Vec::from("REPLCONF")),
+            Value::BulkString(Vec::from("GETACK")),
+            Value::BulkString(Vec::from("*")),
+        ]));
+        ctx_handle.propagate(request);
+        return wait_for_replicas(&ctx_handle, num_replicas).await;
+    });
+}
+
+async fn wait_for_replicas(ctx: &Context, num_replicas: usize) -> i64 {
+    let mut notifications_received: i64 = 0;
+
+    if (ctx.replicas.lock().unwrap().len() == 0) {
+        return 0;
+    }
+
+    loop {
+        ctx.wait_notifier.notified().await;
+        notifications_received += 1;
+
+        if notifications_received >= (num_replicas as i64) {
+            return notifications_received;
+        }
+    }
 }

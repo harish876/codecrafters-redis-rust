@@ -12,12 +12,12 @@ use tracing::{debug, info};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     SimpleString(Vec<u8>),
+    Integer(i64),
     Arrays(Vec<Value>),
     BulkString(Vec<u8>),
     NullBulkString,
     RdbFile(Vec<u8>),
 }
-
 #[derive(Debug, PartialEq)]
 pub enum DecodeError {
     NotImplemented,
@@ -44,10 +44,34 @@ impl Value {
             b'+' => Value::decode_simple_string(buf, pos + 1),
             b'*' => Value::decode_array(buf, pos + 1),
             b'$' => Value::decode_bulk_string(buf, pos + 1),
+            b':' => Value::decode_integer(buf, pos + 1),
             _ => return Err(DecodeError::UnknownPrefix),
         };
 
         consumed.map(|opt| opt.map(|(value, n)| (value, n + 1)))
+    }
+
+    fn decode_integer(buf: &[u8], start: usize) -> Result<Option<(Value, usize)>, DecodeError> {
+        let rest = &buf[start..];
+        match rest.windows(2).position(|w| w == b"\r\n") {
+            None => Ok(None),
+            Some(i) => {
+                //the current start could be an option +/- or start of a number
+                let value_bytes = if (rest[start] == b'+' || rest[start] == b'-') {
+                    &rest[1..i]
+                } else {
+                    &rest[..i]
+                };
+
+                print!(
+                    "Value bytes at decode_integer {:?}",
+                    std::str::from_utf8(value_bytes)
+                );
+                let value: i64 = std::str::from_utf8(value_bytes).unwrap().parse().unwrap();
+                let consumed = i + 2;
+                return Ok(Some((Value::Integer(value), consumed)));
+            }
+        }
     }
 
     fn decode_simple_string(
@@ -89,9 +113,6 @@ impl Value {
         if buf.len() == 0 {
             return Ok(None);
         }
-
-        //$88\r\nRED
-        //    |
 
         let start: usize = 1;
         let rest = &buf[start..]; // we are looking at the buffer from the start offset, but we haven't skipped the $
@@ -170,6 +191,10 @@ impl Value {
                 w.write_all(bytes)?;
                 Ok(())
             }
+            Value::Integer(value) => {
+                write!(w, ":{}\r\n", value)?;
+                Ok(())
+            }
         }
     }
 
@@ -207,6 +232,45 @@ mod tests {
         let input = b"*1\r\n$4\r\nPING\r\n";
 
         let expected = Value::Arrays(vec![Value::BulkString(b"PING".to_vec())]);
+        let mut buf: Vec<u8> = Vec::new();
+        expected.encode(&mut buf).expect("Error while encoding");
+
+        println!("Encoded value: {:?}", std::str::from_utf8(&buf));
+
+        assert_eq!(Value::decode(input), Ok(Some((expected, input.len()))));
+    }
+
+    #[test]
+    fn decode_positive_integer() {
+        let input = b":1000\r\n";
+
+        let expected = Value::Integer(1000);
+        let mut buf: Vec<u8> = Vec::new();
+        expected.encode(&mut buf).expect("Error while encoding");
+
+        println!("Encoded value: {:?}", std::str::from_utf8(&buf));
+
+        assert_eq!(Value::decode(input), Ok(Some((expected, input.len()))));
+    }
+
+    #[test]
+    fn decode_positive_integer_with_sign() {
+        let input = b":+1000\r\n";
+
+        let expected = Value::Integer(1000);
+        let mut buf: Vec<u8> = Vec::new();
+        expected.encode(&mut buf).expect("Error while encoding");
+
+        println!("Encoded value: {:?}", std::str::from_utf8(&buf));
+
+        assert_eq!(Value::decode(input), Ok(Some((expected, input.len()))));
+    }
+
+    #[test]
+    fn decode_negative_integer() {
+        let input = b":-1000\r\n";
+
+        let expected = Value::Integer(-1000);
         let mut buf: Vec<u8> = Vec::new();
         expected.encode(&mut buf).expect("Error while encoding");
 

@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::SendError;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{sleep, timeout as tokio_timeout};
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -27,6 +28,9 @@ pub struct Context {
     pub replicas: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
 
     pub repl_offset: Arc<AtomicUsize>, //only used by replica
+    pub master_write_offset: Arc<AtomicUsize>, //only used by replica
+
+    pub wait_notifier: Arc<Notify>,
 }
 
 impl Context {
@@ -36,7 +40,11 @@ impl Context {
             args: None,
             server_info: ServerInfo::new(),
             replicas: Arc::new(Mutex::new(Vec::new())),
+
             repl_offset: Arc::new(AtomicUsize::new(0)),
+            master_write_offset: Arc::new(AtomicUsize::new(0)),
+
+            wait_notifier: Arc::new(Notify::new()),
         }
     }
 
@@ -46,7 +54,11 @@ impl Context {
             args: Some(args.clone()), //can we remove this copy?
             server_info: ServerInfo::with_args(&args),
             replicas: Arc::new(Mutex::new(Vec::new())),
+
             repl_offset: Arc::new(AtomicUsize::new(0)),
+            master_write_offset: Arc::new(AtomicUsize::new(0)),
+
+            wait_notifier: Arc::new(Notify::new()),
         }
     }
 
@@ -54,13 +66,22 @@ impl Context {
         match self.server_info.role {
             Role::Replica { .. } => {}
             Role::Master => {
-                //TODO: append replica information here
                 self.replicas.lock().unwrap().push(tx);
             }
         }
     }
 
     pub fn propagate(&self, value: Value) {
+        let mut scratch = Vec::new();
+        if let Err(_) = value.encode(&mut scratch) {
+            //todo:process unable to encode errors. This will not happen since we just encoded it
+        }
+        self.master_write_offset
+            .fetch_add(scratch.len(), Ordering::SeqCst);
+
+        //so tracking how many write command bytes the master sent for wait to use later.
+        //which would be replica's ACK <val> where val >= self.master_write_offset
+
         self.replicas
             .lock()
             .unwrap()
@@ -198,14 +219,29 @@ async fn send(
     Ok(())
 }
 
+//There are scenarios where the action of a request needs to be taken outside this sync block
+//Like psync involves creating a
+pub enum HandleRequestAction {
+    None,
+    IsReplicaMasterConnected,
+    Wait {
+        num_replicas: usize,
+        timeout: Duration,
+    },
+}
+
 /// Decode one command from the front of `buf`, execute it, and return the reply
 /// plus how many bytes of `buf` the command used.
 /// TODO: error handling here
-fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize, bool) {
+fn handle_request(
+    ctx: &Context,
+    buf: &[u8],
+    replies: &mut Vec<Value>,
+) -> (usize, HandleRequestAction) {
     match resp::Value::decode(buf) {
         Ok(Some((value, consumed))) => {
             let cmd = Command::try_from(&value);
-            let should_forward = cmd.should_forward();
+            let should_forward = cmd.is_write();
             match cmd {
                 Command::Ping => command::handle_ping(ctx, replies),
                 Command::Echo(response) => command::handle_echo(replies, response),
@@ -215,7 +251,19 @@ fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize
                 Command::ReplConf(cmd) => command::handle_replconf(ctx, &cmd, replies),
                 Command::Psync(_, _) => {
                     command::handle_psync(ctx, replies);
-                    return (consumed, true);
+                    return (consumed, HandleRequestAction::IsReplicaMasterConnected);
+                }
+                Command::Wait {
+                    num_replicas,
+                    timeout,
+                } => {
+                    return (
+                        consumed,
+                        HandleRequestAction::Wait {
+                            num_replicas,
+                            timeout,
+                        },
+                    );
                 }
                 _ => command::handle_unsupported(replies),
             }
@@ -223,16 +271,16 @@ fn handle_request(ctx: &Context, buf: &[u8], replies: &mut Vec<Value>) -> (usize
                 ctx.propagate(value);
             }
 
-            (consumed, false)
+            (consumed, HandleRequestAction::None)
         }
         Ok(None) => {
             //incomplete, needs more bytes
-            (0, false)
+            (0, HandleRequestAction::None)
         }
         Err(e) => {
             error!("error decoding the buffer: {:?} {:?}", buf, e);
             //replies.push(Value::SimpleString(Vec::from("error")));
-            (buf.len(), false)
+            (buf.len(), HandleRequestAction::None)
         }
     }
 }
@@ -270,7 +318,7 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
         let (mut stream, _) = listener.accept().await?;
         let mut ctx_handle = ctx.clone();
         tokio::spawn(async move {
-            if let Err(e) = server::serve_client_connection(&mut ctx_handle, &mut stream).await {
+            if let Err(e) = server::serve_connection(&mut ctx_handle, &mut stream).await {
                 eprintln!("connection error: {e}");
             }
         });
@@ -297,7 +345,19 @@ pub fn is_internal_connection(ctx: &Context, conn: &TcpStream) -> bool {
 
     return false;
 }
-pub async fn serve_client_connection(ctx: &Context, mut conn: &mut TcpStream) -> io::Result<()> {
+enum ClientEnd {
+    Disconnected,
+    BecameReplica(UnboundedReceiver<Value>),
+}
+
+pub async fn serve_connection(ctx: &Context, conn: &mut TcpStream) -> io::Result<()> {
+    match serve_as_client(ctx, conn).await? {
+        ClientEnd::Disconnected => Ok(()),
+        ClientEnd::BecameReplica(rx) => serve_as_replica(conn, rx).await,
+    }
+}
+
+async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<ClientEnd> {
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut replies: Vec<Value> = Vec::new();
@@ -307,8 +367,8 @@ pub async fn serve_client_connection(ctx: &Context, mut conn: &mut TcpStream) ->
 
     loop {
         let n = conn.read_buf(&mut read_buf).await?;
-        if (n == 0) {
-            break;
+        if n == 0 {
+            return Ok(ClientEnd::Disconnected);
         }
         debug!(
             "{} Client Sent Bytes: {:?}",
@@ -316,39 +376,68 @@ pub async fn serve_client_connection(ctx: &Context, mut conn: &mut TcpStream) ->
             read_buf.escape_ascii()
         );
 
-        let mut is_replica_master_connected = false;
+        let mut request_action = HandleRequestAction::None;
         loop {
-            let (consumed, is_master_connected) = handle_request(ctx, &read_buf, &mut replies);
-            if (consumed == 0) {
-                break;
+            let (consumed, action) = handle_request(ctx, &read_buf, &mut replies);
+            if consumed == 0 {
+                break; // nothing complete left: wait for more bytes
             }
             read_buf.drain(..consumed);
-            is_replica_master_connected |= is_master_connected;
+            if !matches!(action, HandleRequestAction::None) {
+                request_action = action;
+            }
         }
 
-        let replica_rx = if is_replica_master_connected {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-            ctx.add_replica(tx);
-            Some(rx)
-        } else {
-            None
+        // 2. Act on it, before sending.
+        let replica_rx = match request_action {
+            HandleRequestAction::None => None,
+            HandleRequestAction::IsReplicaMasterConnected => {
+                // Register BEFORE sending FULLRESYNC + RDB, so no write in between is missed.
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+                ctx.add_replica(tx);
+                Some(rx)
+            }
+            HandleRequestAction::Wait {
+                num_replicas,
+                timeout,
+            } => {
+                // calls handle_wait
+                // which will spawn a task and wait for replicas to notify it
+                // each notification success to be counted is recieved_val >= master_write_offset
+                // the returned future blocks
+                match tokio_timeout(
+                    timeout,
+                    command::handle_wait(ctx, num_replicas, &mut replies),
+                )
+                .await
+                {
+                    Ok(output) => {
+                        let value = output.await?;
+                        replies.push(Value::Integer(value));
+                        println!("Task succeeded: {:?}", value)
+                    }
+                    Err(_) => println!("Task timed out after {:?}", timeout),
+                }
+                None
+            }
         };
 
-        send(&mut conn, &mut write_buf, replies.as_slice(), false).await?;
+        // 3. Send every reply from this batch in one write.
+        send(conn, &mut write_buf, replies.as_slice(), false).await?;
         replies.clear(); //reuse the same response buffer
 
+        // 4. PSYNC answered: hand the connection over to the replica phase.
         if let Some(rx) = replica_rx {
-            forward_to_replica(&mut conn, &mut write_buf, rx).await?;
+            return Ok(ClientEnd::BecameReplica(rx));
         }
     }
-    Ok(())
 }
 
-async fn forward_to_replica(
+async fn serve_as_replica(
     conn: &mut TcpStream,
-    mut write_buf: &mut Vec<u8>,
     mut rx: UnboundedReceiver<Value>,
-) -> Result<(), Error> {
+) -> io::Result<()> {
+    let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     while let Some(val) = rx.recv().await {
         val.encode(&mut write_buf)?;
         conn.write_all(&write_buf).await?;
