@@ -362,19 +362,15 @@ async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<Clie
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut replies: Vec<Value> = Vec::new();
 
-    let is_internal_connection = is_internal_connection(ctx, conn); //TODO use this for some logic splitting between external and internal cmds
-    debug!("Is Internal Connection: {}", is_internal_connection,);
+    // let is_internal_connection = is_internal_connection(ctx, conn); //TODO use this for some logic splitting between external and internal cmds
+    // debug!("Is Internal Connection: {}", is_internal_connection,);
 
     loop {
         let n = conn.read_buf(&mut read_buf).await?;
         if n == 0 {
             return Ok(ClientEnd::Disconnected);
         }
-        debug!(
-            "{} Client Sent Bytes: {:?}",
-            is_internal_connection,
-            read_buf.escape_ascii()
-        );
+        debug!("Client Sent Bytes: {:?}", std::str::from_utf8(&read_buf));
 
         let mut request_action = HandleRequestAction::None;
         loop {
@@ -405,19 +401,19 @@ async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<Clie
                 // which will spawn a task and wait for replicas to notify it
                 // each notification success to be counted is recieved_val >= master_write_offset
                 // the returned future blocks
-                match tokio_timeout(
-                    timeout,
-                    command::handle_wait(ctx, num_replicas, &mut replies),
-                )
-                .await
-                {
-                    Ok(output) => {
-                        let value = output.await?;
-                        replies.push(Value::Integer(value));
-                        println!("Task succeeded: {:?}", value)
-                    }
-                    Err(_) => println!("Task timed out after {:?}", timeout),
-                }
+                debug!("HandleRequestAction::Wait {} {:?}", num_replicas, timeout);
+                let value =
+                    match tokio_timeout(timeout, command::handle_wait(ctx, num_replicas)).await {
+                        Ok(count) => {
+                            info!("Task succeeded: {:?}", count);
+                            count
+                        }
+                        Err(_) => {
+                            let value = error!("Task timed out after {:?}", timeout);
+                            ctx.replicas.lock().unwrap().len() as i64
+                        }
+                    };
+                replies.push(Value::Integer(value as i64));
                 None
             }
         };

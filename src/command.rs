@@ -228,29 +228,23 @@ pub fn handle_psync(ctx: &Context, replies: &mut Vec<Value>) {
     replies.push(Value::RdbFile(rdb_file_bytes));
 }
 
-pub async fn handle_wait(
-    ctx: &Context,
-    num_replicas: usize,
-    replies: &mut Vec<Value>,
-) -> JoinHandle<i64> {
+pub async fn handle_wait(ctx: &Context, num_replicas: usize) -> i64 {
     //we should probably return the join handle for this
-    let ctx_handle = ctx.clone(); //this should use the same notifier reference
-    return tokio::spawn(async move {
-        let request = Value::Arrays(Vec::from([
-            Value::BulkString(Vec::from("REPLCONF")),
-            Value::BulkString(Vec::from("GETACK")),
-            Value::BulkString(Vec::from("*")),
-        ]));
-        ctx_handle.propagate(request);
-        return wait_for_replicas(&ctx_handle, num_replicas).await;
-    });
+    let request = Value::Arrays(Vec::from([
+        Value::BulkString(Vec::from("REPLCONF")),
+        Value::BulkString(Vec::from("GETACK")),
+        Value::BulkString(Vec::from("*")),
+    ]));
+    ctx.propagate(request);
+    wait_for_replicas(ctx, num_replicas).await
 }
 
 async fn wait_for_replicas(ctx: &Context, num_replicas: usize) -> i64 {
     let mut notifications_received: i64 = 0;
+    let connected_replicas = ctx.replicas.lock().unwrap().len();
 
-    if (ctx.replicas.lock().unwrap().len() == 0) {
-        return 0;
+    if (connected_replicas == 0 || connected_replicas < num_replicas) {
+        return connected_replicas as i64;
     }
 
     loop {
