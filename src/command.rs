@@ -181,7 +181,7 @@ pub fn handle_info(ctx: &Context, replies: &mut Vec<Value>, arg_type: InfoComman
 
 pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<Value>) {
     if (ctx.is_replica()) {
-        let offset = ctx.repl_offset.load(Ordering::SeqCst);
+        let offset = ctx.repl_offset.load(Ordering::SeqCst); //this is
         match cmd {
             ReplConfCommand::GetAck(_arg) => {
                 replies.push(Value::Arrays(Vec::from([
@@ -194,11 +194,16 @@ pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<V
         }
     } else {
         //right so here the master could see that the message is a ACK and notify the WAIT task
-        debug!("REPLCONF handled by the master");
         match cmd {
             ReplConfCommand::Ack(offset) => {
                 let master_write_offset = ctx.master_write_offset.load(Ordering::SeqCst);
+                debug!(
+                    "REPLCONF ACK handled by the master. Replica offset: {} master offset {}",
+                    offset, master_write_offset
+                );
                 if *offset >= master_write_offset {
+                    ctx.wait_acks.fetch_add(1, Ordering::SeqCst);
+                    debug!("Incremented wait acks here: {}", ctx.count_acked());
                     ctx.wait_notifier.notify_waiters();
                 }
             }
@@ -240,8 +245,11 @@ pub async fn handle_wait(ctx: &Context, num_replicas: usize) -> i64 {
 }
 
 async fn wait_for_replicas(ctx: &Context, num_replicas: usize) -> i64 {
-    let mut notifications_received: i64 = 0;
     let connected_replicas = ctx.replicas.lock().unwrap().len();
+
+    if (ctx.master_write_offset.load(Ordering::SeqCst) == 0) {
+        return connected_replicas as i64;
+    }
 
     if (connected_replicas == 0 || connected_replicas < num_replicas) {
         return connected_replicas as i64;
@@ -249,10 +257,10 @@ async fn wait_for_replicas(ctx: &Context, num_replicas: usize) -> i64 {
 
     loop {
         ctx.wait_notifier.notified().await;
-        notifications_received += 1;
+        debug!("Notifications recieved: {}", ctx.count_acked());
 
-        if notifications_received >= (num_replicas as i64) {
-            return notifications_received;
+        if ctx.count_acked() >= (num_replicas as i64) {
+            return ctx.count_acked();
         }
     }
 }

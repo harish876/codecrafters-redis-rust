@@ -5,9 +5,11 @@ use crate::db::{Db, Entry};
 use crate::resp::Value;
 use crate::{resp, server};
 
+use bytes::{Buf, BytesMut};
 use clap::Parser;
 use std::io;
 use std::io::Error;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,10 +29,11 @@ pub struct Context {
     pub server_info: ServerInfo,
     pub replicas: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
 
-    pub repl_offset: Arc<AtomicUsize>, //only used by replica
+    pub repl_offset: Arc<AtomicUsize>, //only used by replica to track write + read commands
     pub master_write_offset: Arc<AtomicUsize>, //only used by replica
 
     pub wait_notifier: Arc<Notify>,
+    pub wait_acks: Arc<AtomicUsize>, //only used by replica
 }
 
 impl Context {
@@ -45,6 +48,7 @@ impl Context {
             master_write_offset: Arc::new(AtomicUsize::new(0)),
 
             wait_notifier: Arc::new(Notify::new()),
+            wait_acks: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -59,6 +63,7 @@ impl Context {
             master_write_offset: Arc::new(AtomicUsize::new(0)),
 
             wait_notifier: Arc::new(Notify::new()),
+            wait_acks: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -72,16 +77,6 @@ impl Context {
     }
 
     pub fn propagate(&self, value: Value) {
-        let mut scratch = Vec::new();
-        if let Err(_) = value.encode(&mut scratch) {
-            //todo:process unable to encode errors. This will not happen since we just encoded it
-        }
-        self.master_write_offset
-            .fetch_add(scratch.len(), Ordering::SeqCst);
-
-        //so tracking how many write command bytes the master sent for wait to use later.
-        //which would be replica's ACK <val> where val >= self.master_write_offset
-
         self.replicas
             .lock()
             .unwrap()
@@ -90,6 +85,18 @@ impl Context {
 
     pub fn is_replica(&self) -> bool {
         matches!(self.server_info.role, Role::Replica { .. })
+    }
+
+    pub fn is_master(&self) -> bool {
+        matches!(self.server_info.role, Role::Master)
+    }
+
+    pub fn count_acked(&self) -> i64 {
+        return self.wait_acks.load(Ordering::SeqCst) as i64;
+    }
+
+    pub fn reset_wait_acks(&self) {
+        return self.wait_acks.store(0, Ordering::SeqCst);
     }
 }
 
@@ -176,7 +183,6 @@ impl ServerInfo {
 }
 
 impl Role {
-    /// Parse a `--replicaof "<host> <port>"` argument.
     fn replica_from_arg(replicaof: &str) -> Option<Role> {
         let parts: Vec<&str> = replicaof.split(' ').collect();
         match parts.as_slice() {
@@ -267,7 +273,10 @@ fn handle_request(
                 }
                 _ => command::handle_unsupported(replies),
             }
-            if should_forward {
+            if should_forward && ctx.is_master() {
+                debug!("Consumed bytes at propagate: {}", consumed);
+                ctx.master_write_offset
+                    .fetch_add(consumed, Ordering::SeqCst);
                 ctx.propagate(value);
             }
 
@@ -350,21 +359,47 @@ enum ClientEnd {
     BecameReplica(UnboundedReceiver<Value>),
 }
 
+/*
+        Client  ----------------------> Server
+                     Connection
+                        |
+                        |
+                        |
+                       Task
+
+       [Task-1 Client <-> Master]  (Master can accept connections)
+            (Master main listening task) (these are per connection so Task1...n) (lives as long as the connection is open)
+
+       [Task-2 Client <-> Replica] (Replica can accept connections)
+            (Replica main listening task)
+
+       [Task-3 Replica <-> Master] (Replica establishes connection with master but master wants to send stuff)
+            This is a task in replica process
+
+
+*/
 pub async fn serve_connection(ctx: &Context, conn: &mut TcpStream) -> io::Result<()> {
     match serve_as_client(ctx, conn).await? {
         ClientEnd::Disconnected => Ok(()),
-        ClientEnd::BecameReplica(rx) => serve_as_replica(conn, rx).await,
+        ClientEnd::BecameReplica(rx) => serve_as_replica(ctx, conn, rx).await,
     }
 }
 
 async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<ClientEnd> {
-    let mut read_buf: Vec<u8> = Vec::new();
+    let mut read_buf = BytesMut::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut replies: Vec<Value> = Vec::new();
 
-    // let is_internal_connection = is_internal_connection(ctx, conn); //TODO use this for some logic splitting between external and internal cmds
-    // debug!("Is Internal Connection: {}", is_internal_connection,);
+    read_and_handle_request_master(ctx, conn, &mut read_buf, &mut write_buf, &mut replies).await
+}
 
+async fn read_and_handle_request_master(
+    ctx: &Context,
+    conn: &mut TcpStream,
+    mut read_buf: &mut BytesMut,
+    mut write_buf: &mut Vec<u8>,
+    mut replies: &mut Vec<Value>,
+) -> io::Result<ClientEnd> {
     loop {
         let n = conn.read_buf(&mut read_buf).await?;
         if n == 0 {
@@ -378,7 +413,7 @@ async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<Clie
             if consumed == 0 {
                 break; // nothing complete left: wait for more bytes
             }
-            read_buf.drain(..consumed);
+            read_buf.advance(consumed);
             if !matches!(action, HandleRequestAction::None) {
                 request_action = action;
             }
@@ -388,7 +423,6 @@ async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<Clie
         let replica_rx = match request_action {
             HandleRequestAction::None => None,
             HandleRequestAction::IsReplicaMasterConnected => {
-                // Register BEFORE sending FULLRESYNC + RDB, so no write in between is missed.
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
                 ctx.add_replica(tx);
                 Some(rx)
@@ -409,11 +443,13 @@ async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<Clie
                             count
                         }
                         Err(_) => {
-                            let value = error!("Task timed out after {:?}", timeout);
-                            ctx.replicas.lock().unwrap().len() as i64
+                            let value =
+                                error!("HandleRequestAction::Wait timed out after {:?}", timeout);
+                            ctx.count_acked()
                         }
                     };
                 replies.push(Value::Integer(value as i64));
+                ctx.reset_wait_acks();
                 None
             }
         };
@@ -430,14 +466,47 @@ async fn serve_as_client(ctx: &Context, conn: &mut TcpStream) -> io::Result<Clie
 }
 
 async fn serve_as_replica(
+    ctx: &Context,
     conn: &mut TcpStream,
     mut rx: UnboundedReceiver<Value>,
 ) -> io::Result<()> {
+    //we should write/forward and read from the stream too
+    let mut read_buf = BytesMut::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
-    while let Some(val) = rx.recv().await {
-        val.encode(&mut write_buf)?;
-        conn.write_all(&write_buf).await?;
-        write_buf.clear();
+    let (mut reader, mut writer) = conn.split();
+
+    loop {
+        tokio::select! {
+            //write messages to replica
+            msg = rx.recv() => match msg {
+                Some(val) => {
+                    val.encode(&mut write_buf)?;
+                    writer.write_all(&write_buf).await?;
+                    write_buf.clear();
+                },
+                None => return Ok(())
+            },
+            //read loop -> read messages from replica
+            n = reader.read_buf(&mut read_buf) => {
+                if n? == 0 {
+                    break;
+                }
+                debug!(
+                    "response from replica to master: {:?}",
+                    std::str::from_utf8(&*read_buf),
+                 );
+                let mut replies = Vec::new(); //replies is never used right
+
+                loop {
+                    let (consumed, _action) = handle_request(ctx, &read_buf, &mut replies);
+                    if consumed == 0 {
+                        break; // nothing complete left: wait for more bytes
+                    }
+                    read_buf.advance(consumed);
+                }
+                replies.clear();
+            }
+        }
     }
     Ok(())
 }
@@ -460,34 +529,50 @@ async fn establish_and_serve_master_connection(
 
             let socket = TcpSocket::new_v4()?;
             let mut stream = socket.connect(addr).await?;
-            let mut read_buf: Vec<u8> = Vec::new();
+            let mut read_buf: BytesMut = BytesMut::new();
             let mut write_buf: Vec<u8> = Vec::with_capacity(1024);
-            let mut read_offset = 0; //i think offset will go here
+            let mut replies: Vec<Value> = Vec::new();
 
             handshake(ctx, server_info, &mut stream, &mut read_buf, &mut write_buf).await?;
 
             //listening for messages from master here - INTERNAL_CONNECTION
-            let mut replies: Vec<Value> = Vec::new();
-            loop {
-                loop {
-                    let (consumed, _) = handle_request(ctx, &read_buf, &mut replies);
-                    if consumed == 0 {
-                        break;
-                    }
-                    ctx.repl_offset.fetch_add(consumed, Ordering::SeqCst);
-                    debug!(
-                        "request from master on handle_replica_master_connection: {:?}",
-                        std::str::from_utf8(&read_buf)
-                    );
-                    read_buf.drain(..consumed);
-                }
-                send(&mut stream, &mut write_buf, &replies, true).await?;
-                replies.clear();
+            read_and_handle_request_replica(
+                ctx,
+                &mut stream,
+                &mut read_buf,
+                &mut write_buf,
+                &mut replies,
+            )
+            .await
+        }
+    }
+}
 
-                if stream.read_buf(&mut read_buf).await? == 0 {
-                    return Ok(()); // master closed the connection
-                }
+async fn read_and_handle_request_replica(
+    ctx: &Context,
+    mut stream: &mut TcpStream,
+    mut read_buf: &mut BytesMut,
+    mut write_buf: &mut Vec<u8>,
+    mut replies: &mut Vec<Value>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        loop {
+            let (consumed, _) = handle_request(ctx, &read_buf, &mut replies);
+            if consumed == 0 {
+                break;
             }
+            ctx.repl_offset.fetch_add(consumed, Ordering::SeqCst); //count bytes consumed by the replica
+            debug!(
+                "request from master on handle_replica_master_connection: {:?}",
+                std::str::from_utf8(&read_buf)
+            );
+            read_buf.advance(consumed);
+        }
+        send(&mut stream, &mut write_buf, &replies, true).await?;
+        replies.clear();
+
+        if stream.read_buf(&mut read_buf).await? == 0 {
+            return Ok(()); // master closed the connection
         }
     }
 }
@@ -496,7 +581,7 @@ async fn handshake(
     ctx: &Context,
     server_info: &ServerInfo,
     mut stream: &mut TcpStream,
-    mut read_buf: &mut Vec<u8>,
+    mut read_buf: &mut BytesMut,
     mut write_buf: &mut Vec<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // handshake-1
@@ -547,7 +632,7 @@ async fn handshake(
 async fn read_reply(
     _ctx: &Context,
     stream: &mut TcpStream,
-    read_buf: &mut Vec<u8>,
+    read_buf: &mut BytesMut,
 ) -> io::Result<Value> {
     loop {
         debug!(
@@ -557,7 +642,7 @@ async fn read_reply(
 
         match Value::decode(&read_buf) {
             Ok(Some((request, consumed))) => {
-                read_buf.drain(..consumed);
+                read_buf.advance(consumed);
                 return Ok(request);
             }
             Ok(None) => {}
@@ -573,7 +658,7 @@ async fn read_reply(
 async fn read_rdb(
     _ctx: &Context,
     stream: &mut TcpStream,
-    read_buf: &mut Vec<u8>,
+    read_buf: &mut BytesMut,
 ) -> io::Result<Value> {
     loop {
         debug!(
@@ -583,7 +668,7 @@ async fn read_rdb(
         //read the rdb string after the $ prefix, similar to pos+1
         match Value::decode_rdb_string(&read_buf) {
             Ok(Some((request, consumed))) => {
-                read_buf.drain(..consumed);
+                read_buf.advance(consumed);
 
                 let mut scratch: Vec<u8> = Vec::new();
                 request.encode(&mut scratch)?;

@@ -308,4 +308,25 @@ mod tests {
             panic!("decode for RDB string failed") //maybe not the most idiomatic way to assert a None type
         }
     }
+
+    #[test]
+    #[ignore = "just an exercise"]
+    fn chap4_slice_type_exercise() {
+        let input1 = "a string with some spaces";
+        let input2 = "astringwithnospaces";
+
+        fn first_word(input: &str) -> &str {
+            let iter: Vec<&str> = input.split(' ').collect();
+
+            if iter.is_empty() {
+                //no spaces found right
+                return input;
+            }
+
+            iter.first().unwrap()
+        }
+
+        assert_eq!(first_word(input1), "a");
+        assert_eq!(first_word(input2), input2);
+    }
 }
