@@ -341,7 +341,7 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let ctx = Context::with_args(args);
+    let ctx = Arc::new(Context::with_args(args));
     let server_info = &ctx.server_info;
 
     let addr = format!("127.0.0.1:{}", ctx.args.as_ref().unwrap().port);

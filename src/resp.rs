@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use tracing::{debug, info};
 
+//TODO: Is there a better option than an annoying Vec<u8>
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     SimpleString(Vec<u8>),
