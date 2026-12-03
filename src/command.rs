@@ -5,6 +5,7 @@ use crate::resp::Value;
 use crate::server::{Context, Role};
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::*;
+use bytes::Bytes;
 use std::ascii::AsciiExt;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -14,13 +15,13 @@ use tracing::{debug, error};
 #[derive(Debug)]
 pub enum Command {
     Ping,
-    Echo(Vec<u8>),
+    Echo(Bytes),
     Unsupported,
     Set(Vec<Value>),
     Get(Vec<Value>),
     Info(InfoCommand),
     ReplConf(ReplConfCommand),
-    Psync(Vec<u8>, i32),
+    Psync(Bytes, i32),
     Config(ConfigCommand),
     Wait {
         num_replicas: usize,
@@ -30,9 +31,9 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum ReplConfCommand {
-    GetAck(Vec<u8>),
-    Monitoring(Vec<u8>),
-    Capa(Vec<u8>),
+    GetAck(Bytes),
+    Monitoring(Bytes),
+    Capa(Bytes),
     Unsupported,
     Ack(usize),
 }
@@ -74,7 +75,7 @@ impl Command {
             },
             (b"PSYNC", [Value::BulkString(replication_id), Value::BulkString(offset)]) => {
                 Command::Psync(
-                    replication_id.to_vec(),
+                    replication_id.clone(),
                     std::str::from_utf8(offset).unwrap().parse().unwrap(),
                 )
             }
@@ -112,7 +113,7 @@ impl Command {
                     _ => Command::Config(Unsupported),
                 }
             }
-            (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),
+            (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.clone()),
             (b"SET", [args @ ..]) => Command::Set(args.to_vec()),
             (b"GET", [args @ ..]) => Command::Get(args.to_vec()),
             _ => Command::Unsupported,
@@ -128,12 +129,12 @@ impl Command {
 }
 pub fn handle_ping(ctx: &Context, replies: &mut Vec<Value>) {
     if (!ctx.is_replica()) {
-        replies.push(Value::SimpleString(Vec::from("PONG")));
+        replies.push(Value::simple_string("PONG"));
     }
 }
 
-pub fn handle_echo(replies: &mut Vec<Value>, response: Vec<u8>) {
-    replies.push(Value::BulkString(response))
+pub fn handle_echo(replies: &mut Vec<Value>, response: Bytes) {
+    replies.push(Value::bulk_string(response))
 }
 
 pub fn handle_set(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
@@ -152,7 +153,7 @@ pub fn handle_set(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
         ] => {
             let entry = Entry::new(value.clone());
             let expires_at: Instant = Instant::now();
-            let expiry_duration: u64 = String::from_utf8(expiry_duration.clone())
+            let expiry_duration: u64 = String::from_utf8(expiry_duration.to_vec())
                 .unwrap()
                 .parse()
                 .unwrap_or(0); //we should probably throw this
@@ -175,23 +176,23 @@ pub fn handle_set(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
         }
     }
     if (!ctx.is_replica()) {
-        replies.push(Value::SimpleString(Vec::from("OK")));
+        replies.push(Value::simple_string("OK"));
     }
 }
 
 pub fn handle_get(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
     match args.as_slice() {
-        [Value::BulkString(key)] => match ctx.db_handle.get(&key) {
+        [Value::BulkString(key)] => match ctx.db_handle.get(key.clone()) {
             Ok(Some(value)) => replies.push(Value::BulkString(value.get().into())),
             Ok(None) => replies.push(Value::NullBulkString),
             Err(e) => {
                 error!("Error doing GET: {:?}", e);
-                replies.push(Value::SimpleString(Vec::from("error")));
+                replies.push(Value::simple_string("error"));
             }
         },
         _ => {
             error!("GET did not receive enough args: {:?}", args);
-            replies.push(Value::SimpleString(Vec::from("error")));
+            replies.push(Value::simple_string("error"));
         }
     }
 }
@@ -202,7 +203,7 @@ pub fn handle_info(ctx: &Context, replies: &mut Vec<Value>, arg_type: InfoComman
             let server_info = &ctx.server_info;
             replies.push(server_info.encode());
         }
-        _ => replies.push(Value::SimpleString(Vec::from("error"))),
+        _ => replies.push(Value::simple_string("error")),
     }
 }
 
@@ -211,13 +212,13 @@ pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<V
         let offset = ctx.repl_offset.load(Ordering::SeqCst); //this is
         match cmd {
             ReplConfCommand::GetAck(_arg) => {
-                replies.push(Value::Arrays(Vec::from([
-                    Value::BulkString(Vec::from("REPLCONF")),
-                    Value::BulkString(Vec::from("ACK")),
-                    Value::BulkString(offset.to_string().into_bytes()),
-                ])));
+                replies.push(Value::array([
+                    Bytes::from("REPLCONF"),
+                    "ACK".into(),
+                    Bytes::from(offset.to_string()),
+                ]));
             }
-            _ => replies.push(Value::SimpleString(Vec::from("OK"))),
+            _ => replies.push(Value::simple_string("OK")),
         }
     } else {
         //right so here the master could see that the message is a ACK and notify the WAIT task
@@ -236,19 +237,19 @@ pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<V
             }
             _ => {}
         }
-        replies.push(Value::SimpleString(Vec::from("OK")));
+        replies.push(Value::simple_string("OK"));
     }
 }
 
 pub fn handle_unsupported(replies: &mut Vec<Value>) {
-    replies.push(Value::SimpleString(Vec::from("error")))
+    replies.push(Value::simple_string("error"))
 }
 
 pub fn handle_psync(ctx: &Context, replies: &mut Vec<Value>) {
-    replies.push(Value::SimpleString(Vec::from(format!(
+    replies.push(Value::simple_string(format!(
         "FULLRESYNC {} 0",
         ctx.server_info.master_replid
-    ))));
+    )));
 
     //if master we add it our in-memory replica list
     //add to replica list in ctx
@@ -257,16 +258,12 @@ pub fn handle_psync(ctx: &Context, replies: &mut Vec<Value>) {
 
     // Reply with a RDB file
     let rdb_file_bytes = BASE64_STANDARD.decode(constants::EMPTY_RDB_FILE).unwrap();
-    replies.push(Value::RdbFile(rdb_file_bytes));
+    replies.push(Value::rdb_string(rdb_file_bytes));
 }
 
 pub async fn handle_wait(ctx: &Context, num_replicas: usize) -> i64 {
     //we should probably return the join handle for this
-    let request = Value::Arrays(Vec::from([
-        Value::BulkString(Vec::from("REPLCONF")),
-        Value::BulkString(Vec::from("GETACK")),
-        Value::BulkString(Vec::from("*")),
-    ]));
+    let request = Value::array(["REPLCONF", "GETACK", "*"]);
     ctx.propagate(request);
     wait_for_replicas(ctx, num_replicas).await
 }

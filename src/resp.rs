@@ -4,7 +4,9 @@
 //! slice the caller owns; encoding writes into anything that implements `Write`.
 use crate::resp::Value::SimpleString;
 use crate::{Args, Context};
+use bytes::Bytes;
 use std::cmp::{PartialEq, max, min};
+use std::i64;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use tracing::{debug, info};
@@ -12,12 +14,12 @@ use tracing::{debug, info};
 //TODO: Is there a better option than an annoying Vec<u8>
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    SimpleString(Vec<u8>),
+    SimpleString(Bytes),
     Integer(i64),
     Arrays(Vec<Value>),
-    BulkString(Vec<u8>),
+    BulkString(Bytes),
     NullBulkString,
-    RdbFile(Vec<u8>),
+    RdbFile(Bytes),
 }
 #[derive(Debug, PartialEq)]
 pub enum DecodeError {
@@ -66,9 +68,12 @@ impl Value {
 
                 print!(
                     "Value bytes at decode_integer {:?}",
-                    std::str::from_utf8(value_bytes)
+                    std::str::from_utf8(value_bytes.as_ref())
                 );
-                let value: i64 = std::str::from_utf8(value_bytes).unwrap().parse().unwrap();
+                let value: i64 = std::str::from_utf8(value_bytes.as_ref())
+                    .unwrap()
+                    .parse()
+                    .unwrap();
                 let consumed = i + 2;
                 return Ok(Some((Value::Integer(value), consumed)));
             }
@@ -85,7 +90,10 @@ impl Value {
             Some(i) => {
                 let line = &rest[..i];
                 let consumed = i + 2; //we are at the \r in \r\n
-                return Ok(Some((Value::SimpleString(Vec::from(line)), consumed)));
+                return Ok(Some((
+                    Value::SimpleString(Bytes::copy_from_slice(line)),
+                    consumed,
+                )));
             }
         }
     }
@@ -105,7 +113,10 @@ impl Value {
                 }
                 let line = &str_line[..str_length];
                 let consumed = skipped + str_length + 2; //we are at the \r in \r\n
-                return Ok(Some((Value::BulkString(Vec::from(line)), consumed)));
+                return Ok(Some((
+                    Value::BulkString(Bytes::copy_from_slice(line)),
+                    consumed,
+                )));
             }
         }
     }
@@ -130,7 +141,10 @@ impl Value {
                 }
                 let line = &str_line[..str_length];
                 let consumed = skipped + str_length + start;
-                return Ok(Some((Value::RdbFile(Vec::from(line)), consumed)));
+                return Ok(Some((
+                    Value::RdbFile(Bytes::copy_from_slice(line)),
+                    consumed,
+                )));
             }
         }
     }
@@ -204,6 +218,32 @@ impl Value {
         self.encode(&mut write_buf).unwrap();
         return write_buf;
     }
+
+    pub fn simple_string(item: impl Into<Bytes>) -> Value {
+        Value::SimpleString(item.into())
+    }
+
+    pub fn integer(item: impl Into<Bytes>) -> Value {
+        let value = std::str::from_utf8(&*item.into()).unwrap().parse().unwrap(); //revisit this logic
+        Value::Integer(value)
+    }
+
+    pub fn bulk_string(item: impl Into<Bytes>) -> Value {
+        Value::BulkString(item.into())
+    }
+
+    pub fn rdb_string(item: impl Into<Bytes>) -> Value {
+        Value::RdbFile(item.into())
+    }
+
+    pub fn array(items: impl IntoIterator<Item = impl Into<Bytes>>) -> Value {
+        Value::Arrays(
+            items
+                .into_iter()
+                .map(|v| Value::BulkString(v.into()))
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +272,7 @@ mod tests {
     fn decodes_ping_command() {
         let input = b"*1\r\n$4\r\nPING\r\n";
 
-        let expected = Value::Arrays(vec![Value::BulkString(b"PING".to_vec())]);
+        let expected = Value::array(["PING"]);
         let mut buf: Vec<u8> = Vec::new();
         expected.encode(&mut buf).expect("Error while encoding");
 
@@ -283,18 +323,18 @@ mod tests {
     #[test]
     fn decode_rdb_string() {
         let mut scratch: Vec<u8> = Vec::new();
-        Value::RdbFile(Vec::from("foobar"))
+        Value::rdb_string("foobar")
             .encode(&mut scratch)
             .expect("Failed to encode RDB file");
 
-        Value::SimpleString(Vec::from("OK"))
+        Value::simple_string("OK")
             .encode(&mut scratch)
             .expect("Failed to encode RDB file");
 
         if let Some((value, consumed)) =
             Value::decode_rdb_string(&scratch).expect("Error decoding RDB string")
         {
-            assert_eq!(value, Value::RdbFile(Vec::from("foobar")));
+            assert_eq!(value, Value::rdb_string("foobar"));
             scratch.drain(..consumed);
         } else {
             panic!("decode for RDB string failed") //maybe not the most idiomatic way to assert a None type
@@ -303,7 +343,7 @@ mod tests {
         if let Some((value, consumed)) =
             Value::decode(&scratch).expect("Error decoding simple string after RDB")
         {
-            assert_eq!(value, Value::SimpleString(Vec::from("OK")));
+            assert_eq!(value, Value::rdb_string("OK"));
             scratch.drain(..consumed);
         } else {
             panic!("decode for RDB string failed") //maybe not the most idiomatic way to assert a None type

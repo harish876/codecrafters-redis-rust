@@ -5,7 +5,7 @@ use crate::db::{Db, Entry};
 use crate::resp::Value;
 use crate::{resp, server};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use clap::Parser;
 use std::io;
 use std::io::Error;
@@ -185,7 +185,7 @@ impl ServerInfo {
                 response, master_host, master_port
             );
         }
-        Value::BulkString(Vec::from(response))
+        Value::bulk_string(response)
     }
 }
 
@@ -308,23 +308,21 @@ fn handle_config(ctx: &Context, replies: &mut Vec<Value>, cmd: ConfigCommand) {
                 if ctx.args.is_some() && ctx.args.as_ref().unwrap().dir.is_some() {
                     let args = ctx.args.as_ref().unwrap();
                     let dir = args.dir.clone().unwrap();
-                    replies.push(Value::Arrays(Vec::from([
-                        Value::BulkString(Vec::from("dir")),
-                        Value::BulkString(Vec::from(
-                            dir.to_string_lossy().into_owned().into_bytes(),
-                        )),
-                    ])))
+                    replies.push(Value::array([
+                        Bytes::from("dir"),
+                        Bytes::from(dir.to_string_lossy().into_owned()),
+                    ]));
                 }
                 //todo: handle else case perhaps better
             }
             ConfigGetArgs::DbFileName => {
                 if ctx.args.is_some() && ctx.args.as_ref().unwrap().dbfilename.is_some() {
                     let args = ctx.args.as_ref().unwrap();
-                    let db_file_name = Vec::from(args.dbfilename.clone().unwrap());
-                    replies.push(Value::Arrays(Vec::from([
-                        Value::BulkString(Vec::from("dbfilename")),
-                        Value::BulkString(db_file_name),
-                    ])))
+                    let db_file_name = args.dbfilename.clone().unwrap();
+                    replies.push(Value::array([
+                        Bytes::from("dbfilename"),
+                        Bytes::from(db_file_name),
+                    ]))
                 }
                 //todo: handle else case perhaps better
             }
@@ -625,42 +623,33 @@ async fn handshake(
     mut write_buf: &mut Vec<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // handshake-1
-    let request = [Value::Arrays(Vec::from([Value::BulkString(Vec::from(
-        "PING",
-    ))]))];
+    let request = [Value::array(["PING"])];
     send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-1
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // PONG
 
     // handshake-2a
-    let request = [Value::Arrays(Vec::from([
-        Value::BulkString(Vec::from("REPLCONF")),
-        Value::BulkString(Vec::from("listening-port")),
-        Value::BulkString(Vec::from(server_info.port.to_string())),
-    ]))];
+    let port = server_info.port.to_string();
+    let request = [Value::array([
+        Bytes::from("REPLCONF"),
+        "listening-port".into(),
+        port.into(),
+    ])];
     send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-2a
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // OK
 
     // handshake-2b
-    let request = [Value::Arrays(Vec::from([
-        Value::BulkString(Vec::from("REPLCONF")),
-        Value::BulkString(Vec::from("capa")),
-        Value::BulkString(Vec::from("psync2")),
-    ]))];
+    let request = [Value::array(["REPLCONF", "capa", "psync2"])];
     send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-2b
     let _reply = read_reply(ctx, &mut stream, &mut read_buf).await?; // OK
 
     // handshake-3
-    let request = [Value::Arrays(Vec::from([
-        Value::BulkString(Vec::from("PSYNC")),
-        Value::BulkString(Vec::from("?")),
-        Value::BulkString(Vec::from("-1")),
-    ]))];
+    let request = [Value::array(["PSYNC", "?", "-1"])];
     send(&mut stream, &mut write_buf, &request, false).await?;
 
     //wait for response-3
@@ -741,18 +730,12 @@ mod tests {
 
         // First command.
         let (consumed, _) = handle_request(&ctx, &input[pos..], &mut replies);
-        assert_eq!(
-            *replies.get(0).unwrap(),
-            Value::SimpleString(Vec::from("PONG"))
-        );
+        assert_eq!(*replies.get(0).unwrap(), Value::simple_string("PONG"));
         assert_eq!(consumed, 14);
         pos += consumed;
 
         let (consumed, _) = handle_request(&ctx, &input[pos..], &mut replies);
-        assert_eq!(
-            *replies.get(0).unwrap(),
-            Value::SimpleString(Vec::from("PONG"))
-        );
+        assert_eq!(*replies.get(0).unwrap(), Value::simple_string("PONG"));
         pos += consumed;
 
         assert_eq!(
