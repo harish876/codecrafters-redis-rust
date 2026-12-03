@@ -1,9 +1,11 @@
+use crate::command::ConfigCommand::Unsupported;
 use crate::constants;
 use crate::db::Entry;
 use crate::resp::Value;
 use crate::server::{Context, Role};
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::*;
+use std::ascii::AsciiExt;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -19,6 +21,7 @@ pub enum Command {
     Info(InfoCommand),
     ReplConf(ReplConfCommand),
     Psync(Vec<u8>, i32),
+    Config(ConfigCommand),
     Wait {
         num_replicas: usize,
         timeout: Duration,
@@ -38,6 +41,18 @@ pub enum ReplConfCommand {
 pub enum InfoCommand {
     Replication,
     UnsupportedInfoArg,
+}
+
+#[derive(Debug)]
+pub enum ConfigCommand {
+    Get(ConfigGetArgs),
+    Unsupported,
+}
+
+#[derive(Debug)]
+pub enum ConfigGetArgs {
+    Dir,
+    DbFileName,
 }
 
 impl InfoCommand {}
@@ -83,6 +98,18 @@ impl Command {
                     timeout: Duration::from_millis(
                         std::str::from_utf8(timeout).unwrap().parse().unwrap(),
                     ),
+                }
+            }
+            (b"CONFIG", [Value::BulkString(config_command), Value::BulkString(arg)]) => {
+                match config_command.to_ascii_uppercase().as_slice() {
+                    b"GET" => match arg.to_ascii_uppercase().as_slice() {
+                        b"DIR" => Command::Config(ConfigCommand::Get(ConfigGetArgs::Dir)),
+                        b"DBFILENAME" => {
+                            Command::Config(ConfigCommand::Get(ConfigGetArgs::DbFileName))
+                        }
+                        _ => Command::Config(Unsupported),
+                    },
+                    _ => Command::Config(Unsupported),
                 }
             }
             (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.to_vec()),

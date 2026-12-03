@@ -1,5 +1,5 @@
 use crate::command;
-use crate::command::Command;
+use crate::command::{Command, ConfigCommand, ConfigGetArgs};
 use crate::constants;
 use crate::db::{Db, Entry};
 use crate::resp::Value;
@@ -9,6 +9,7 @@ use bytes::{Buf, BytesMut};
 use clap::Parser;
 use std::io;
 use std::io::Error;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -111,6 +112,12 @@ pub struct Args {
 
     #[arg(short, long)]
     pub verbose: bool,
+
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
+    #[arg(long)]
+    pub dbfilename: Option<String>,
 }
 
 /// Static, per-process server configuration. Built once at startup, never mutated.
@@ -238,7 +245,6 @@ pub enum HandleRequestAction {
 
 /// Decode one command from the front of `buf`, execute it, and return the reply
 /// plus how many bytes of `buf` the command used.
-/// TODO: error handling here
 fn handle_request(
     ctx: &Context,
     buf: &[u8],
@@ -259,6 +265,7 @@ fn handle_request(
                     command::handle_psync(ctx, replies);
                     return (consumed, HandleRequestAction::IsReplicaMasterConnected);
                 }
+                Command::Config(cmd) => handle_config(ctx, replies, cmd),
                 Command::Wait {
                     num_replicas,
                     timeout,
@@ -293,6 +300,39 @@ fn handle_request(
         }
     }
 }
+
+fn handle_config(ctx: &Context, replies: &mut Vec<Value>, cmd: ConfigCommand) {
+    match cmd {
+        ConfigCommand::Get(arg) => match arg {
+            ConfigGetArgs::Dir => {
+                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dir.is_some() {
+                    let args = ctx.args.as_ref().unwrap();
+                    let dir = args.dir.clone().unwrap();
+                    replies.push(Value::Arrays(Vec::from([
+                        Value::BulkString(Vec::from("dir")),
+                        Value::BulkString(Vec::from(
+                            dir.to_string_lossy().into_owned().into_bytes(),
+                        )),
+                    ])))
+                }
+                //todo: handle else case perhaps better
+            }
+            ConfigGetArgs::DbFileName => {
+                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dbfilename.is_some() {
+                    let args = ctx.args.as_ref().unwrap();
+                    let db_file_name = Vec::from(args.dbfilename.clone().unwrap());
+                    replies.push(Value::Arrays(Vec::from([
+                        Value::BulkString(Vec::from("dbfilename")),
+                        Value::BulkString(db_file_name),
+                    ])))
+                }
+                //todo: handle else case perhaps better
+            }
+        },
+        ConfigCommand::Unsupported => {}
+    }
+}
+
 pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
