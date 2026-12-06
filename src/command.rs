@@ -1,7 +1,9 @@
 use crate::command::ConfigCommand::Unsupported;
 use crate::constants;
-use crate::db::Entry;
+use crate::db::{Entry, Ttl, TtlUnit};
+use crate::rdb::{Rdb, save_rdb_file};
 use crate::resp::Value;
+use crate::resp::Value::RdbFile;
 use crate::server::{Context, Role};
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::*;
@@ -23,10 +25,12 @@ pub enum Command {
     ReplConf(ReplConfCommand),
     Psync(Bytes, i32),
     Config(ConfigCommand),
+    Keys(Bytes),
     Wait {
         num_replicas: usize,
         timeout: Duration,
     },
+    Save,
 }
 
 #[derive(Debug)]
@@ -113,6 +117,8 @@ impl Command {
                     _ => Command::Config(Unsupported),
                 }
             }
+            (b"SAVE", _) => Command::Save,
+            (b"KEYS", [Value::BulkString(search_str)]) => Command::Keys(search_str.clone()),
             (b"ECHO", [Value::BulkString(response)]) => Command::Echo(response.clone()),
             (b"SET", [args @ ..]) => Command::Set(args.to_vec()),
             (b"GET", [args @ ..]) => Command::Get(args.to_vec()),
@@ -141,7 +147,10 @@ pub fn handle_set(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
     //revisit the way we handle this. We seem to clone quite a bit
     match args.as_slice() {
         [Value::BulkString(key), Value::BulkString(value)] => {
-            if let Err(e) = ctx.db_handle.set(key.to_vec(), Entry::new(value.clone())) {
+            if let Err(e) = ctx
+                .db_handle
+                .set(key.to_vec(), Entry::new(key.clone(), value.clone()))
+            {
                 error!("Error doing SET: {:?}", e);
             }
         }
@@ -151,23 +160,23 @@ pub fn handle_set(ctx: &Context, replies: &mut Vec<Value>, args: Vec<Value>) {
             Value::BulkString(expiry_unit),
             Value::BulkString(expiry_duration),
         ] => {
-            let entry = Entry::new(value.clone());
-            let expires_at: Instant = Instant::now();
             let expiry_duration: u64 = String::from_utf8(expiry_duration.to_vec())
                 .unwrap()
                 .parse()
                 .unwrap_or(0); //we should probably throw this
 
-            let expires_at: Instant = Instant::now()
-                + match expiry_unit.to_ascii_uppercase().as_slice() {
-                    b"EX" => Duration::from_secs(expiry_duration),
-                    b"PX" => Duration::from_millis(expiry_duration),
-                    _ => Duration::from_secs(0),
-                };
-            if let Err(e) = ctx
-                .db_handle
-                .set(key.to_vec(), Entry::with_expiry(value.clone(), expires_at))
-            {
+            let ttl: Option<Ttl> = match expiry_unit.to_ascii_uppercase().as_slice() {
+                b"EX" => Some(Ttl::new(Duration::from_secs(expiry_duration), TtlUnit::SEC)),
+                b"PX" => Some(Ttl::new(
+                    Duration::from_millis(expiry_duration),
+                    TtlUnit::MILLIS,
+                )),
+                _ => None,
+            };
+            if let Err(e) = ctx.db_handle.set(
+                key.to_vec(),
+                Entry::with_ttl(key.clone(), value.clone(), ttl),
+            ) {
                 error!("Error doing SET: {:?}", e);
             }
         }
@@ -239,6 +248,51 @@ pub fn handle_replconf(ctx: &Context, cmd: &ReplConfCommand, replies: &mut Vec<V
         }
         replies.push(Value::simple_string("OK"));
     }
+}
+
+pub fn handle_config(ctx: &Context, replies: &mut Vec<Value>, cmd: ConfigCommand) {
+    match cmd {
+        ConfigCommand::Get(arg) => match arg {
+            ConfigGetArgs::Dir => {
+                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dir.is_some() {
+                    let args = ctx.args.as_ref().unwrap();
+                    let dir = args.dir.clone().unwrap();
+                    replies.push(Value::array([
+                        Bytes::from("dir"),
+                        Bytes::from(dir.to_string_lossy().into_owned()),
+                    ]));
+                }
+                //todo: handle else case perhaps better
+            }
+            ConfigGetArgs::DbFileName => {
+                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dbfilename.is_some() {
+                    let args = ctx.args.as_ref().unwrap();
+                    let db_file_name = args.dbfilename.clone().unwrap();
+                    replies.push(Value::array([
+                        Bytes::from("dbfilename"),
+                        Bytes::from(db_file_name),
+                    ]))
+                }
+                //todo: handle else case perhaps better
+            }
+        },
+        ConfigCommand::Unsupported => {}
+    }
+}
+
+pub fn handle_save(ctx: &Context, replies: &mut Vec<Value>) {
+    //TODO: implement snapshotting
+    let db_snapshot = ctx.db_handle.snapshot();
+    let args = &ctx.args;
+    if args.is_none() {
+        error!("No arg list passed to redis process")
+        //TODO -> handle early return
+    }
+
+    if let Err(_e) = save_rdb_file(args.clone().unwrap(), db_snapshot) {
+        //todo -> moving the snapshot into save_rdb_file
+    };
+    replies.push(Value::simple_string("OK"))
 }
 
 pub fn handle_unsupported(replies: &mut Vec<Value>) {

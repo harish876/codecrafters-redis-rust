@@ -3,6 +3,7 @@
 pub mod command;
 pub mod constants;
 pub mod db;
+pub mod rdb;
 pub mod resp;
 pub mod server;
 

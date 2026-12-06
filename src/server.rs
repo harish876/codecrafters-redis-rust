@@ -1,10 +1,12 @@
-use crate::command;
 use crate::command::{Command, ConfigCommand, ConfigGetArgs};
 use crate::constants;
 use crate::db::{Db, Entry};
 use crate::resp::Value;
+use crate::{command, rdb};
 use crate::{resp, server};
+use std::env::args;
 
+use crate::resp::Value::RdbFile;
 use bytes::{Buf, Bytes, BytesMut};
 use clap::Parser;
 use std::io;
@@ -265,7 +267,14 @@ fn handle_request(
                     command::handle_psync(ctx, replies);
                     return (consumed, HandleRequestAction::IsReplicaMasterConnected);
                 }
-                Command::Config(cmd) => handle_config(ctx, replies, cmd),
+                Command::Config(cmd) => command::handle_config(ctx, replies, cmd),
+                Command::Save => command::handle_save(ctx, replies),
+                Command::Keys(search_str) => match search_str.as_ref() {
+                    // The RDB file was loaded into the Db at startup, so KEYS reads the Db:
+                    // no file access here, and keys SET since startup are included.
+                    b"*" => replies.push(Value::array(ctx.db_handle.keys())),
+                    _ => replies.push(Value::simple_string("error")), // only "*" is supported
+                },
                 Command::Wait {
                     num_replicas,
                     timeout,
@@ -300,35 +309,53 @@ fn handle_request(
         }
     }
 }
-
-fn handle_config(ctx: &Context, replies: &mut Vec<Value>, cmd: ConfigCommand) {
-    match cmd {
-        ConfigCommand::Get(arg) => match arg {
-            ConfigGetArgs::Dir => {
-                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dir.is_some() {
-                    let args = ctx.args.as_ref().unwrap();
-                    let dir = args.dir.clone().unwrap();
-                    replies.push(Value::array([
-                        Bytes::from("dir"),
-                        Bytes::from(dir.to_string_lossy().into_owned()),
-                    ]));
-                }
-                //todo: handle else case perhaps better
-            }
-            ConfigGetArgs::DbFileName => {
-                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dbfilename.is_some() {
-                    let args = ctx.args.as_ref().unwrap();
-                    let db_file_name = args.dbfilename.clone().unwrap();
-                    replies.push(Value::array([
-                        Bytes::from("dbfilename"),
-                        Bytes::from(db_file_name),
-                    ]))
-                }
-                //todo: handle else case perhaps better
-            }
-        },
-        ConfigCommand::Unsupported => {}
+/// Read `--dir`/`--dbfilename` and put every live key from it into the Db.
+/// A missing file (or no --dir/--dbfilename) means an empty database, not an error.
+/// Runs once at startup, so blocking file I/O here doesn't stall any connection.
+fn load_rdb_into_db(ctx: &Context) {
+    let Some(args) = ctx.args.as_ref() else { return };
+    if args.dir.is_none() || args.dbfilename.is_none() {
+        return; // nothing configured: start empty
     }
+
+    let file = match rdb::RdbFile::from_args(args) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            info!("No RDB file found: starting with an empty database");
+            return;
+        }
+        Err(e) => {
+            error!("Failed to read RDB file: {e}");
+            return;
+        }
+    };
+
+    let rdb = match file.decode() {
+        Ok(rdb) => rdb,
+        Err(e) => {
+            error!("Failed to decode RDB file: {e:?}");
+            return;
+        }
+    };
+
+    let mut loaded = 0;
+    for subsection in rdb.data.subsections {
+        if subsection.db_number != 0 {
+            continue; // only database 0 is supported
+        }
+        for entry in subsection.entries {
+            if entry.is_expired() {
+                continue; // already expired: don't load it
+            }
+            let key = entry.key.clone();
+            if let Err(e) = ctx.db_handle.set(key, entry) {
+                error!("Failed to load RDB entry: {e:?}");
+            } else {
+                loaded += 1;
+            }
+        }
+    }
+    info!("Loaded {loaded} keys from RDB file");
 }
 
 pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
@@ -341,6 +368,9 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let ctx = Arc::new(Context::with_args(args));
     let server_info = &ctx.server_info;
+
+    // Load the RDB snapshot once, before serving anyone.
+    load_rdb_into_db(&ctx);
 
     let addr = format!("127.0.0.1:{}", ctx.args.as_ref().unwrap().port);
     let listener = TcpListener::bind(addr).await?;

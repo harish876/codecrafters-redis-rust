@@ -343,7 +343,7 @@ mod tests {
         if let Some((value, consumed)) =
             Value::decode(&scratch).expect("Error decoding simple string after RDB")
         {
-            assert_eq!(value, Value::rdb_string("OK"));
+            assert_eq!(value, Value::simple_string("OK"));
             scratch.drain(..consumed);
         } else {
             panic!("decode for RDB string failed") //maybe not the most idiomatic way to assert a None type
