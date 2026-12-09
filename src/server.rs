@@ -135,20 +135,28 @@ pub struct Args {
 }
 impl Args {
     pub fn new() -> Self {
-        let mut args = Self::parse();
+        let args = &mut Self::parse();
 
         //this means no --dir flag was passed in
         if args.dir.to_owned().to_string_lossy() == "default" {
             // i hate this code
             match current_dir() {
-                Ok(dir) => args.dir = dir,
+                Ok(dir) => {
+                    args.dir = dir.clone();
+                }
                 Err(e) => {
                     error!("could not get current directory {}", e);
                 }
             }
         }
 
-        args
+        //lets create dir/appendonlydir
+        if args.appendonly == "yes" {
+            let append_dir = args.dir.join(args.appenddirname.clone());
+            debug!("creating appenddir {:?}", append_dir);
+            std::fs::create_dir_all(append_dir).unwrap();
+        }
+        args.clone()
     }
 }
 
