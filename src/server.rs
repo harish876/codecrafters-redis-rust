@@ -5,6 +5,7 @@ use crate::resp::Value;
 use crate::{command, rdb};
 use crate::{resp, server};
 use std::env::{args, current_dir};
+use std::io::Write;
 
 use crate::resp::Value::RdbFile;
 use bytes::{Buf, Bytes, BytesMut};
@@ -143,22 +144,40 @@ impl Args {
             args.dir = current_dir()?;
         }
 
-        //lets create dir/appendonlydir. making it an enum would be nicer
-        if args.appendonly == "yes" {
-            let append_dir = args.dir.join(args.appenddirname.clone());
-            debug!("creating appenddir {:?}", append_dir);
-
-            if !std::fs::exists(&append_dir)? {
-                std::fs::create_dir_all(&append_dir)?;
-            }
-
-            //lets create the file now
-            let increment_num = 1; //todo: make it part of ctx idk
-            let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, 1);
-            std::fs::File::create_new(append_dir.join(append_file_name))?;
-        }
+        create_append_only_artifacts(args)?;
         Ok(args.clone())
     }
+}
+
+fn create_append_only_artifacts(args: &mut Args) -> Result<(), Error> {
+    //lets create dir/appendonlydir. making it an enum would be nicer
+    if args.appendonly == "no" {
+        return Ok(());
+    }
+
+    let append_dir = args.dir.join(args.appenddirname.clone());
+    debug!("creating appenddir {:?}", append_dir);
+
+    if !std::fs::exists(&append_dir)? {
+        std::fs::create_dir_all(&append_dir)?;
+    }
+
+    //lets create the aof file now
+    let increment_num = 1; //todo: make it part of ctx idk
+    let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, 1);
+    std::fs::File::create_new(append_dir.join(&append_file_name))?;
+
+    //lets create the manifest file now
+    let manifest_file_name = format!("{}.manifest", args.appendfilename);
+    let manifest_file_path = append_dir.join(manifest_file_name);
+    std::fs::File::create_new(&manifest_file_path)?;
+
+    let manifest_file_contents = format!("file {} seq 1 type i", &append_file_name); //TODO: figure out writer
+    let mut f = std::fs::File::options()
+        .append(true)
+        .open(&manifest_file_path)?;
+    writeln!(&mut f, "{}", manifest_file_contents)?;
+    Ok(())
 }
 
 /// Static, per-process server configuration. Built once at startup, never mutated.
