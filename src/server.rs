@@ -43,7 +43,7 @@ impl Context {
     pub fn new() -> Context {
         Context {
             db_handle: Db::new(),
-            args: Arc::new(Args::new()),
+            args: Arc::new(Args::new().unwrap()), //fix this error ig
             server_info: ServerInfo::new(),
             replicas: Arc::new(Mutex::new(Vec::new())),
 
@@ -134,29 +134,30 @@ pub struct Args {
     pub appendfsync: String, //Controls whether AOF persistence is enabled or disabled
 }
 impl Args {
-    pub fn new() -> Self {
+    pub fn new() -> io::Result<Self> {
         let args = &mut Self::parse();
 
         //this means no --dir flag was passed in
+        // i hate this code
         if args.dir.to_owned().to_string_lossy() == "default" {
-            // i hate this code
-            match current_dir() {
-                Ok(dir) => {
-                    args.dir = dir.clone();
-                }
-                Err(e) => {
-                    error!("could not get current directory {}", e);
-                }
-            }
+            args.dir = current_dir()?;
         }
 
-        //lets create dir/appendonlydir
+        //lets create dir/appendonlydir. making it an enum would be nicer
         if args.appendonly == "yes" {
             let append_dir = args.dir.join(args.appenddirname.clone());
             debug!("creating appenddir {:?}", append_dir);
-            std::fs::create_dir_all(append_dir).unwrap();
+
+            if !std::fs::exists(&append_dir)? {
+                std::fs::create_dir_all(&append_dir)?;
+            }
+
+            //lets create the file now
+            let increment_num = 1; //todo: make it part of ctx idk
+            let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, 1);
+            std::fs::File::create_new(append_dir.join(append_file_name))?;
         }
-        args.clone()
+        Ok(args.clone())
     }
 }
 
@@ -398,7 +399,7 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let args = Args::new();
+    let args = Args::new()?;
     let ctx = Arc::new(Context::with_args(args));
     let server_info = &ctx.server_info;
 
