@@ -58,6 +58,10 @@ pub enum ConfigCommand {
 pub enum ConfigGetArgs {
     Dir,
     DbFileName,
+    AppendOnly,
+    AppendDirName,
+    AppendFileName,
+    AppendFsync,
 }
 
 impl InfoCommand {}
@@ -111,6 +115,18 @@ impl Command {
                         b"DIR" => Command::Config(ConfigCommand::Get(ConfigGetArgs::Dir)),
                         b"DBFILENAME" => {
                             Command::Config(ConfigCommand::Get(ConfigGetArgs::DbFileName))
+                        }
+                        b"APPENDONLY" => {
+                            Command::Config(ConfigCommand::Get(ConfigGetArgs::AppendOnly))
+                        }
+                        b"APPENDDIRNAME" => {
+                            Command::Config(ConfigCommand::Get(ConfigGetArgs::AppendDirName))
+                        }
+                        b"APPENDFILENAME" => {
+                            Command::Config(ConfigCommand::Get(ConfigGetArgs::AppendFileName))
+                        }
+                        b"APPENDFSYNC" => {
+                            Command::Config(ConfigCommand::Get(ConfigGetArgs::AppendFsync))
                         }
                         _ => Command::Config(Unsupported),
                     },
@@ -254,26 +270,46 @@ pub fn handle_config(ctx: &Context, replies: &mut Vec<Value>, cmd: ConfigCommand
     match cmd {
         ConfigCommand::Get(arg) => match arg {
             ConfigGetArgs::Dir => {
-                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dir.is_some() {
-                    let args = ctx.args.as_ref().unwrap();
-                    let dir = args.dir.clone().unwrap();
-                    replies.push(Value::array([
-                        Bytes::from("dir"),
-                        Bytes::from(dir.to_string_lossy().into_owned()),
-                    ]));
-                }
-                //todo: handle else case perhaps better
+                let dir = ctx.args.dir.clone();
+                replies.push(Value::array([
+                    Bytes::from("dir"),
+                    Bytes::from(dir.to_string_lossy().into_owned()),
+                ]));
             }
             ConfigGetArgs::DbFileName => {
-                if ctx.args.is_some() && ctx.args.as_ref().unwrap().dbfilename.is_some() {
-                    let args = ctx.args.as_ref().unwrap();
-                    let db_file_name = args.dbfilename.clone().unwrap();
-                    replies.push(Value::array([
-                        Bytes::from("dbfilename"),
-                        Bytes::from(db_file_name),
-                    ]))
-                }
-                //todo: handle else case perhaps better
+                let db_file_name = ctx.args.dbfilename.clone();
+                replies.push(Value::array([
+                    Bytes::from("dbfilename"),
+                    Bytes::from(db_file_name),
+                ]))
+            }
+            ConfigGetArgs::AppendOnly => {
+                let append_only_option = ctx.args.appendonly.clone();
+                replies.push(Value::array([
+                    Bytes::from("appendonly"),
+                    Bytes::from(append_only_option),
+                ]))
+            }
+            ConfigGetArgs::AppendDirName => {
+                let append_only_dir = ctx.args.appenddirname.clone();
+                replies.push(Value::array([
+                    Bytes::from("appenddirname"),
+                    Bytes::from(append_only_dir.to_string_lossy().into_owned()),
+                ]))
+            }
+            ConfigGetArgs::AppendFileName => {
+                let append_file_name = ctx.args.appendfilename.clone();
+                replies.push(Value::array([
+                    Bytes::from("appendfilename"),
+                    Bytes::from(append_file_name),
+                ]))
+            }
+            ConfigGetArgs::AppendFsync => {
+                let append_fsync = ctx.args.appendfsync.clone();
+                replies.push(Value::array([
+                    Bytes::from("appendfsync"),
+                    Bytes::from(append_fsync),
+                ]))
             }
         },
         ConfigCommand::Unsupported => {}
@@ -284,12 +320,8 @@ pub fn handle_save(ctx: &Context, replies: &mut Vec<Value>) {
     //TODO: implement snapshotting
     let db_snapshot = ctx.db_handle.snapshot();
     let args = &ctx.args;
-    if args.is_none() {
-        error!("No arg list passed to redis process")
-        //TODO -> handle early return
-    }
 
-    if let Err(_e) = save_rdb_file(args.clone().unwrap(), db_snapshot) {
+    if let Err(_e) = save_rdb_file(args.clone(), db_snapshot) {
         //todo -> moving the snapshot into save_rdb_file
     };
     replies.push(Value::simple_string("OK"))

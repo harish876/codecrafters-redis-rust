@@ -4,7 +4,7 @@ use crate::db::{Db, Entry};
 use crate::resp::Value;
 use crate::{command, rdb};
 use crate::{resp, server};
-use std::env::args;
+use std::env::{args, current_dir};
 
 use crate::resp::Value::RdbFile;
 use bytes::{Buf, Bytes, BytesMut};
@@ -27,7 +27,7 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
 pub struct Context {
-    pub args: Option<Args>,
+    pub args: Arc<Args>,
     pub db_handle: Db,
     pub server_info: ServerInfo,
     pub replicas: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
@@ -43,7 +43,7 @@ impl Context {
     pub fn new() -> Context {
         Context {
             db_handle: Db::new(),
-            args: None,
+            args: Arc::new(Args::new()),
             server_info: ServerInfo::new(),
             replicas: Arc::new(Mutex::new(Vec::new())),
 
@@ -58,7 +58,7 @@ impl Context {
     pub fn with_args(args: Args) -> Context {
         Context {
             db_handle: Db::new(),
-            args: Some(args.clone()), //can we remove this copy?
+            args: Arc::new(args.clone()), //can we remove this copy? -< made it into an arc
             server_info: ServerInfo::with_args(&args),
             replicas: Arc::new(Mutex::new(Vec::new())),
 
@@ -109,17 +109,47 @@ pub struct Args {
     #[arg(short, long, default_value_t = 6379)]
     pub port: u16,
 
-    #[arg(short, long, default_value = "master")]
+    #[arg(long, default_value = "master")]
     pub replicaof: String,
 
     #[arg(short, long)]
     pub verbose: bool,
 
-    #[arg(long)]
-    pub dir: Option<PathBuf>,
+    #[arg(long, default_value = "default")]
+    pub dir: PathBuf,
 
-    #[arg(long)]
-    pub dbfilename: Option<String>,
+    #[arg(long, default_value = "dump.rdb")]
+    pub dbfilename: String,
+
+    #[arg(long, default_value = "no")]
+    pub appendonly: String, //Controls whether AOF persistence is enabled or disabled
+
+    #[arg(long, default_value = "appendonlydir")]
+    pub appenddirname: PathBuf, //The subdirectory under dir where AOF and manifest files are stored
+
+    #[arg(long, default_value = "appendonly.aof")]
+    pub appendfilename: String, //Controls whether AOF persistence is enabled or disabled
+
+    #[arg(long, default_value = "everysec")]
+    pub appendfsync: String, //Controls whether AOF persistence is enabled or disabled
+}
+impl Args {
+    pub fn new() -> Self {
+        let mut args = Self::parse();
+
+        //this means no --dir flag was passed in
+        if args.dir.to_owned().to_string_lossy() == "default" {
+            // i hate this code
+            match current_dir() {
+                Ok(dir) => args.dir = dir,
+                Err(e) => {
+                    error!("could not get current directory {}", e);
+                }
+            }
+        }
+
+        args
+    }
 }
 
 /// Static, per-process server configuration. Built once at startup, never mutated.
@@ -313,12 +343,7 @@ fn handle_request(
 /// A missing file (or no --dir/--dbfilename) means an empty database, not an error.
 /// Runs once at startup, so blocking file I/O here doesn't stall any connection.
 fn load_rdb_into_db(ctx: &Context) {
-    let Some(args) = ctx.args.as_ref() else { return };
-    if args.dir.is_none() || args.dbfilename.is_none() {
-        return; // nothing configured: start empty
-    }
-
-    let file = match rdb::RdbFile::from_args(args) {
+    let file = match rdb::RdbFile::from_args(ctx.args.clone()) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             info!("No RDB file found: starting with an empty database");
@@ -365,16 +390,16 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let args = Args::parse();
+    let args = Args::new();
     let ctx = Arc::new(Context::with_args(args));
     let server_info = &ctx.server_info;
 
     // Load the RDB snapshot once, before serving anyone.
     load_rdb_into_db(&ctx);
 
-    let addr = format!("127.0.0.1:{}", ctx.args.as_ref().unwrap().port);
+    let addr = format!("127.0.0.1:{}", ctx.args.port);
     let listener = TcpListener::bind(addr).await?;
-    info!("Listening on port {}\n", ctx.args.as_ref().unwrap().port);
+    info!("Listening on port {}\n", ctx.args.port);
 
     match server_info.role {
         Role::Replica { .. } => {

@@ -7,6 +7,7 @@ use std::fmt::{Debug, Display, Formatter, Pointer, Write};
 use std::io::{BufReader, BufWriter, Write as IOWrite};
 use std::ops::{BitAnd, BitAndAssign, BitOrAssign, BitXor};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{io, u16};
 use tokio::fs;
@@ -139,25 +140,8 @@ impl RdbMetadata {
         Ok(())
     }
 }
-/// Write `len` with RDB size encoding (the inverse of `length_encoded`'s size part):
-/// 0b00 → 6 bits, 0b01 → 14 bits big-endian, 0b10 → 32 bits big-endian.
-fn write_size<W: std::io::Write>(w: &mut W, len: usize) -> io::Result<()> {
-    if len < 1 << 6 {
-        w.write_all(&[len as u8]) // 0b00xxxxxx
-    } else if len < 1 << 14 {
-        w.write_all(&[0x40 | (len >> 8) as u8, (len & 0xFF) as u8]) // 0b01xxxxxx xxxxxxxx
-    } else {
-        let len = u32::try_from(len).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "string too long for RDB size encoding",
-            )
-        })?;
-        w.write_all(&[0x80])?; // 0b10000000, then 4 bytes big-endian
-        w.write_all(&len.to_be_bytes())
-    }
-}
 
+//TODO: Revisit
 /// Write a string: its size, then its bytes.
 /// Always the plain form: the C0/C1/C2 integer forms are only an optimization,
 /// and the decoder reads both.
@@ -250,6 +234,26 @@ impl RdbDataSubsection {
     }
 }
 
+//TODO: Revisit: collocate with read_size
+/// Write `len` with RDB size encoding (the inverse of `length_encoded`'s size part):
+/// 0b00 → 6 bits, 0b01 → 14 bits big-endian, 0b10 → 32 bits big-endian.
+fn write_size<W: std::io::Write>(w: &mut W, len: usize) -> io::Result<()> {
+    if len < 1 << 6 {
+        w.write_all(&[len as u8]) // 0b00xxxxxx
+    } else if len < 1 << 14 {
+        w.write_all(&[0x40 | (len >> 8) as u8, (len & 0xFF) as u8]) // 0b01xxxxxx xxxxxxxx
+    } else {
+        let len = u32::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "string too long for RDB size encoding",
+            )
+        })?;
+        w.write_all(&[0x80])?; // 0b10000000, then 4 bytes big-endian
+        w.write_all(&len.to_be_bytes())
+    }
+}
+
 pub struct RdbEof {
     crc_checksum: u64,
 }
@@ -289,24 +293,14 @@ impl RdbFile<Bytes> {
             inner: Bytes::from(file_contents),
         })
     }
-
-    /// Read `<dir>/<dbfilename>`. A missing file comes back as `io::ErrorKind::NotFound`,
-    /// which the caller treats as "start with an empty database".
-    pub fn from_args(args: &Args) -> io::Result<Self> {
-        match (&args.dir, &args.dbfilename) {
-            (Some(dir), Some(dbfilename)) => {
-                let path = dir.join(dbfilename);
-                let file_contents: Vec<u8> = std::fs::read(&path)?;
-                Ok(RdbFile {
-                    inner: Bytes::from(file_contents),
-                })
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--dir and --dbfilename are both required to load an RDB file",
-            )),
-        }
+    pub fn from_args(args: Arc<Args>) -> io::Result<Self> {
+        let path = args.dir.join(args.dbfilename.clone());
+        let file_contents: Vec<u8> = std::fs::read(&path)?;
+        Ok(RdbFile {
+            inner: Bytes::from(file_contents),
+        })
     }
+
     pub fn decode(mut self) -> Result<Rdb, RdbError> {
         let header = self.header()?;
         let metadata = self.metadata()?;
@@ -421,43 +415,129 @@ impl RdbFile<Bytes> {
             crc_checksum: take_u64(&mut self.inner, Endianness::LITTLE)?,
         })
     }
-
-    /// Read a size-encoded number (the 0b00 / 0b01 / 0b10 forms).
-    /// Used on its own for database indexes and FB hash table sizes,
-    /// and by `length_encoded` for string lengths.
+    //TODO: Revisit -> copy_last_n_bits can be replaced with a mask
+    /// Read a size-encoded number on its own: the database index and the FB hash
+    /// table sizes. Same rules as `length_encoded`, but no string body follows.
     pub fn read_size(&mut self) -> Result<usize, RdbError> {
         let len_byte = take_u8(&mut self.inner, Endianness::BIG)?;
+        let mut len = 0;
+
         match len_byte >> 6 {
-            // 0b00: the remaining 6 bits
-            0b00 => Ok((len_byte & 0x3F) as usize),
-            // 0b01: the remaining 6 bits + the next byte, big-endian (14 bits)
-            0b01 => {
-                let next_byte = take_u8(&mut self.inner, Endianness::BIG)?;
-                Ok((((len_byte & 0x3F) as usize) << 8) | next_byte as usize)
+            0b00 => {
+                /* If the first two bits are 0b00:
+                The length is the remaining 6 bits of the byte.
+                In this example, the length is 10: */
+
+                len = usize::from(len_byte);
             }
-            // 0b10: the next 4 bytes, big-endian
-            0b10 => Ok(take_u32(&mut self.inner, Endianness::BIG)? as usize),
-            // 0b11 is a special string format, not a size
-            _ => Err(InvalidRdbFile),
+            0b01 => {
+                /* If the first two bits are 0b01:
+                The length is the next 14 bits
+                (remaining 6 bits in the first byte, combined with the next byte),
+                in big-endian (read left-to-right).
+                In this example, the length is 700: */
+
+                need!(
+                    &mut self.inner,
+                    1,
+                    "Not enough bytes to decode size {}",
+                    self.inner.remaining()
+                );
+                let mut result: u16 = 0;
+                let remaining = copy_last_n_bits(len_byte, 6);
+                let next_byte = take_u8(&mut self.inner, Endianness::BIG)?;
+
+                let len_bytes = Bytes::from_iter([remaining, next_byte]); //14 bits
+                len = u16::from_be_bytes(*len_bytes.as_array().unwrap()) as usize; //aha
+
+                //TODO: more elegant solution
+                //result = ((0b00111111 & len_byte) | next_byte) as u16; //oh or with first 6 bits
+                //len = result as usize;
+            }
+            0b10 => {
+                /* If the first two bits are 0b10:
+                Ignore the remaining 6 bits of the first byte.
+                The length is the next 4 bytes, in big-endian (read left-to-right).
+                In this example, the length is 17000: */
+
+                need!(
+                    &mut self.inner,
+                    4,
+                    "Not enough bytes to decode size {}",
+                    self.inner.remaining()
+                );
+                let len_bytes = take_u32(&mut self.inner, Endianness::BIG)?;
+                len = len_bytes as usize; //aha
+            }
+            0b11 => {
+                /* If the first two bits are 0b11:
+                The remaining 6 bits specify a type of string encoding.
+                That's a string format, not a size. */
+                return Err(InvalidRdbFile);
+            }
+            _ => {}
         }
+        Ok(len)
     }
 
-    /// Read a string-encoded value: a size and that many bytes,
-    /// or one of the 0b11 special formats (C0 / C1 / C2 integers).
     pub fn length_encoded(&mut self) -> Result<LengthEncoded, RdbError> {
-        match self.next_byte() {
-            Some(len_byte) if len_byte >> 6 == 0b11 => {
-                self.inner.advance(1);
-                self.string_encoded(len_byte)
+        let len_byte = take_u8(&mut self.inner, Endianness::BIG)?;
+        let mut len = 0;
+
+        match len_byte >> 6 {
+            0b00 => {
+                /* If the first two bits are 0b00:
+                The length is the remaining 6 bits of the byte.
+                In this example, the length is 10: */
+
+                len = usize::from(len_byte);
             }
-            _ => {
-                let len = self.read_size()?;
-                Ok(LengthEncoded {
-                    inner: take_bytes(&mut self.inner, len)?,
-                    size: len,
-                })
+            0b01 => {
+                /* If the first two bits are 0b01:
+                The length is the next 14 bits
+                (remaining 6 bits in the first byte, combined with the next byte),
+                in big-endian (read left-to-right).
+                In this example, the length is 700: */
+
+                need!(
+                    &mut self.inner,
+                    1,
+                    "Not enough bytes to decode length of encoded string {}",
+                    self.inner.remaining()
+                );
+                let remaining = copy_last_n_bits(len_byte, 6);
+                let next_byte = take_u8(&mut self.inner, Endianness::BIG)?;
+
+                let len_bytes = Bytes::from_iter([remaining, next_byte]); //14 bits
+                len = u16::from_be_bytes(*len_bytes.as_array().unwrap()) as usize; //aha
             }
+            0b10 => {
+                /* If the first two bits are 0b10:
+                Ignore the remaining 6 bits of the first byte.
+                The length is the next 4 bytes, in big-endian (read left-to-right).
+                In this example, the length is 17000: */
+
+                need!(
+                    &mut self.inner,
+                    4,
+                    "Not enough bytes to decode length of encoded string {}",
+                    self.inner.remaining()
+                );
+                let len_bytes = take_u32(&mut self.inner, Endianness::BIG)?;
+                len = len_bytes as usize; //aha
+            }
+            0b11 => {
+                /* If the first two bits are 0b11:
+                The remaining 6 bits specify a type of string encoding.
+                See string encoding section. */
+                return self.string_encoded(len_byte);
+            }
+            _ => {}
         }
+        Ok(LengthEncoded {
+            inner: take_bytes(&mut self.inner, len)?,
+            size: len,
+        })
     }
 
     pub fn string_encoded(&mut self, len_byte: u8) -> Result<LengthEncoded, RdbError> {
@@ -518,38 +598,36 @@ impl RdbFile<Bytes> {
         Ok(result)
     }
 }
-pub fn save_rdb_file(args: Args, snapshot: HashMap<Bytes, Entry>) -> io::Result<()> {
-    if args.dir.is_some() && args.dbfilename.is_some() {
-        let new_file_name = format!("{}_new", args.dbfilename.unwrap());
-        let mut new_file_path = PathBuf::new();
-        new_file_path.push(args.dir.unwrap());
-        new_file_path.push(new_file_name);
-        let file_result = std::fs::File::create_new(new_file_path);
+pub fn save_rdb_file(args: Arc<Args>, snapshot: HashMap<Bytes, Entry>) -> io::Result<()> {
+    let new_file_name = format!("{}_new", args.dbfilename);
+    let mut new_file_path = PathBuf::new();
+    new_file_path.push(args.dir.clone());
+    new_file_path.push(new_file_name);
+    let file_result = std::fs::File::create_new(new_file_path);
 
-        match file_result {
-            Ok(f) => {
-                let mut writer = BufWriter::new(f);
-                //WRITE HEADER
-                writer.write(HEADER)?;
+    match file_result {
+        Ok(f) => {
+            let mut writer = BufWriter::new(f);
+            //WRITE HEADER
+            writer.write(HEADER)?;
 
-                //WRITE METADATA
-                let entry = Entry::new(REDIS_VERSION_KEY, REDIS_VERSION);
-                let metadata = RdbMetadata::with_rdb_entries(vec![entry]);
-                metadata.encode(&mut writer)?;
+            //WRITE METADATA
+            let entry = Entry::new(REDIS_VERSION_KEY, REDIS_VERSION);
+            let metadata = RdbMetadata::with_rdb_entries(vec![entry]);
+            metadata.encode(&mut writer)?;
 
-                RdbData::encode_snapshot(&snapshot, &mut writer)?;
+            RdbData::encode_snapshot(&snapshot, &mut writer)?;
 
-                let eof = RdbEof {
-                    crc_checksum: 0, //todo
-                };
+            let eof = RdbEof {
+                crc_checksum: 0, //todo
+            };
 
-                eof.encode(&mut writer)?;
-                writer.flush()?;
-                //TODO: rename file and replace old one
-            }
-            Err(e) => {
-                error!("error creating a new temp file for db snapshot {}", e);
-            }
+            eof.encode(&mut writer)?;
+            writer.flush()?;
+            //TODO: rename file and replace old one
+        }
+        Err(e) => {
+            error!("error creating a new temp file for db snapshot {}", e);
         }
     }
 
@@ -770,7 +848,10 @@ mod tests {
         // FC: absolute Unix time in ms
         assert_eq!(db.entries[1].key.as_ref(), b"foo");
         let ttl = db.entries[1].ttl.as_ref().unwrap();
-        assert_eq!(ttl.expiry, UNIX_EPOCH + Duration::from_millis(1713824559637));
+        assert_eq!(
+            ttl.expiry,
+            UNIX_EPOCH + Duration::from_millis(1713824559637)
+        );
 
         // FD: absolute Unix time in seconds
         assert_eq!(db.entries[2].key.as_ref(), b"baz");
@@ -833,9 +914,14 @@ mod tests {
     #[test]
     fn test_read_size_for_indexes_and_table_sizes() {
         assert_eq!(RdbFile::from_vec(vec![0x0A]).read_size().unwrap(), 10);
-        assert_eq!(RdbFile::from_vec(vec![0x42, 0xBC]).read_size().unwrap(), 700);
         assert_eq!(
-            RdbFile::from_vec(vec![0x80, 0x00, 0x00, 0x42, 0x68]).read_size().unwrap(),
+            RdbFile::from_vec(vec![0x42, 0xBC]).read_size().unwrap(),
+            700
+        );
+        assert_eq!(
+            RdbFile::from_vec(vec![0x80, 0x00, 0x00, 0x42, 0x68])
+                .read_size()
+                .unwrap(),
             17000
         );
         // 0b11 is a string format, not a size
