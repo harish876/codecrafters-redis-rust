@@ -4,12 +4,14 @@ use crate::db::{Db, Entry};
 use crate::resp::Value;
 use crate::{command, rdb};
 use crate::{resp, server};
+use std::any::Any;
 use std::env::{args, current_dir};
 use std::io::Write;
 
 use crate::resp::Value::RdbFile;
 use bytes::{Buf, Bytes, BytesMut};
 use clap::Parser;
+use clap::builder::Str;
 use std::io;
 use std::io::Error;
 use std::path::PathBuf;
@@ -19,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::SendError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep, timeout as tokio_timeout};
 use tracing::{debug, error, info};
@@ -31,14 +33,55 @@ pub struct Context {
     pub args: Arc<Args>,
     pub db_handle: Db,
     pub server_info: ServerInfo,
-    pub replicas: Arc<Mutex<Vec<mpsc::UnboundedSender<Value>>>>,
+    pub replicas: Arc<Mutex<Vec<UnboundedSender<Value>>>>,
 
     pub repl_offset: Arc<AtomicUsize>, //only used by replica to track write + read commands
     pub master_write_offset: Arc<AtomicUsize>, //only used by replica
 
     pub wait_notifier: Arc<Notify>,
     pub wait_acks: Arc<AtomicUsize>, //only used by replica
+
+    pub aof_producer: Option<Arc<Mutex<UnboundedSender<Value>>>>,
 }
+
+// pub struct AofOptions {
+//     pub enabled: bool,
+//     pub incr: AtomicUsize,
+//     pub fsync_strategy: AofFsyncStrategy,
+// }
+//
+// pub enum AofFsyncStrategy {
+//     EverySec,
+//     Always,
+//     Unsupported,
+// }
+//
+// impl From<&str> for AofFsyncStrategy {
+//     fn from(value: &str) -> Self {
+//         match value {
+//             "everysec" => EverySec,
+//             "always" => Always,
+//             _ => Unsupported,
+//         }
+//     }
+// }
+// impl AofOptions {
+//     pub fn new() -> Self {
+//         Self {
+//             enabled: false,
+//             incr: AtomicUsize::new(1),
+//             fsync_strategy: EverySec,
+//         }
+//     }
+//
+//     pub fn with_args(args: &Args) -> Self {
+//         Self {
+//             enabled: args.appendonly == "yes",
+//             incr: AtomicUsize::new(1),
+//             fsync_strategy: AofFsyncStrategy::from(args.appendfsync.as_str()),
+//         }
+//     }
+// }
 
 impl Context {
     pub fn new() -> Context {
@@ -53,14 +96,16 @@ impl Context {
 
             wait_notifier: Arc::new(Notify::new()),
             wait_acks: Arc::new(AtomicUsize::new(0)),
+
+            aof_producer: None,
         }
     }
 
-    pub fn with_args(args: Args) -> Context {
+    pub fn with_args(args: &Args) -> Context {
         Context {
             db_handle: Db::new(),
             args: Arc::new(args.clone()), //can we remove this copy? -< made it into an arc
-            server_info: ServerInfo::with_args(&args),
+            server_info: ServerInfo::with_args(args),
             replicas: Arc::new(Mutex::new(Vec::new())),
 
             repl_offset: Arc::new(AtomicUsize::new(0)),
@@ -68,7 +113,27 @@ impl Context {
 
             wait_notifier: Arc::new(Notify::new()),
             wait_acks: Arc::new(AtomicUsize::new(0)),
+
+            aof_producer: None,
         }
+    }
+
+    pub fn attach_aof_producer(&mut self, sender: UnboundedSender<Value>) {
+        self.aof_producer = Some(Arc::new(Mutex::new(sender))); //sender moved into context right
+    }
+
+    pub fn propagate_to_aof_channel(&self, value: Value) -> Result<(), SendError<Value>> {
+        if self.aof_producer.is_none() {
+            return Ok(());
+        }
+
+        //do we need a mutable aof_producer?
+        self.aof_producer
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .send(value)
     }
 
     pub fn add_replica(&self, tx: mpsc::UnboundedSender<Value>) {
@@ -144,12 +209,15 @@ impl Args {
             args.dir = current_dir()?;
         }
 
-        create_append_only_artifacts(args)?;
         Ok(args.clone())
+    }
+
+    pub fn is_aof_enabled(&self) -> bool {
+        return self.appendonly == "yes";
     }
 }
 
-fn create_append_only_artifacts(args: &mut Args) -> Result<(), Error> {
+fn create_append_only_artifacts(args: &Args) -> Result<(), Error> {
     //lets create dir/appendonlydir. making it an enum would be nicer
     if args.appendonly == "no" {
         return Ok(());
@@ -164,7 +232,7 @@ fn create_append_only_artifacts(args: &mut Args) -> Result<(), Error> {
 
     //lets create the aof file now
     let increment_num = 1; //todo: make it part of ctx idk
-    let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, 1);
+    let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, increment_num);
     std::fs::File::create_new(append_dir.join(&append_file_name))?;
 
     //lets create the manifest file now
@@ -347,11 +415,18 @@ fn handle_request(
                 }
                 _ => command::handle_unsupported(replies),
             }
-            if should_forward && ctx.is_master() {
-                debug!("Consumed bytes at propagate: {}", consumed);
-                ctx.master_write_offset
-                    .fetch_add(consumed, Ordering::SeqCst);
-                ctx.propagate(value);
+            if should_forward {
+                //avoid this clone somehow
+                //propagate to the aof channel
+                ctx.propagate_to_aof_channel(value.clone()).unwrap();
+
+                //propagate to the replica channel
+                if ctx.is_master() {
+                    debug!("Consumed bytes at propagate: {}", consumed);
+                    ctx.master_write_offset
+                        .fetch_add(consumed, Ordering::SeqCst);
+                    ctx.propagate(value);
+                }
             }
 
             (consumed, HandleRequestAction::None)
@@ -418,9 +493,36 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let args = Args::new()?;
-    let ctx = Arc::new(Context::with_args(args));
-    let server_info = &ctx.server_info;
+    let args = Arc::new(Args::new()?);
+    let mut ctx = Context::with_args(args.as_ref());
+
+    //TODO: nice helpers here to factor out this code
+    if (args.is_aof_enabled()) {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<resp::Value>();
+
+        ctx.attach_aof_producer(sender);
+
+        //lets create the aof artifacts
+        create_append_only_artifacts(&args)?;
+
+        tokio::spawn(async move {
+            let append_dir = args.dir.join(args.appenddirname.clone());
+            let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, 1);
+
+            let mut aof_file = std::fs::File::options()
+                .append(true)
+                .open(append_dir.join(&append_file_name))
+                .unwrap(); //todo handle this unwrap
+
+            //we could just open the file in append only mode
+            while let Some(value) = receiver.recv().await {
+                debug!("Value recieved in AOF channel: {:?}", value);
+                value.encode(&mut aof_file).unwrap(); //todo handle this unwrap
+            }
+        });
+    }
+
+    let ctx = Arc::new(ctx); //reinit pattern of doom
 
     // Load the RDB snapshot once, before serving anyone.
     load_rdb_into_db(&ctx);
@@ -429,7 +531,7 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(addr).await?;
     info!("Listening on port {}\n", ctx.args.port);
 
-    match server_info.role {
+    match ctx.server_info.role {
         Role::Replica { .. } => {
             let mut ctx_handle = ctx.clone();
             tokio::spawn(async move {
