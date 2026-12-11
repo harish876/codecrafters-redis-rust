@@ -1,12 +1,12 @@
 use crate::command::{Command, ConfigCommand, ConfigGetArgs};
-use crate::constants;
 use crate::db::{Db, Entry};
 use crate::resp::Value;
+use crate::{aof, constants};
 use crate::{command, rdb};
 use crate::{resp, server};
 use std::any::Any;
 use std::env::{args, current_dir};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 
 use crate::resp::Value::RdbFile;
 use bytes::{Buf, Bytes, BytesMut};
@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::fs::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::mpsc::error::SendError;
@@ -50,11 +51,12 @@ pub struct Context {
 //     pub fsync_strategy: AofFsyncStrategy,
 // }
 //
-// pub enum AofFsyncStrategy {
-//     EverySec,
-//     Always,
-//     Unsupported,
-// }
+#[derive(Debug)]
+pub enum AofFsyncStrategy {
+    EverySec,
+    Always,
+    Unsupported,
+}
 //
 // impl From<&str> for AofFsyncStrategy {
 //     fn from(value: &str) -> Self {
@@ -215,39 +217,28 @@ impl Args {
     pub fn is_aof_enabled(&self) -> bool {
         return self.appendonly == "yes";
     }
-}
 
-fn create_append_only_artifacts(args: &Args) -> Result<(), Error> {
-    //lets create dir/appendonlydir. making it an enum would be nicer
-    if args.appendonly == "no" {
-        return Ok(());
+    pub fn get_aof_dir(&self) -> PathBuf {
+        self.dir.join(self.appenddirname.clone())
     }
 
-    let append_dir = args.dir.join(args.appenddirname.clone());
-    debug!("creating appenddir {:?}", append_dir);
-
-    if !std::fs::exists(&append_dir)? {
-        std::fs::create_dir_all(&append_dir)?;
+    pub fn get_aof_data_file(&self, incr: usize) -> PathBuf {
+        let append_file_name = format!("{}.{}.incr.aof", self.appendfilename, incr);
+        self.get_aof_dir().join(append_file_name)
+    }
+    pub fn get_aof_manifest_file(&self) -> PathBuf {
+        let manifest_file_name = format!("{}.manifest", self.appendfilename);
+        self.get_aof_dir().join(manifest_file_name)
     }
 
-    //lets create the aof file now
-    let increment_num = 1; //todo: make it part of ctx idk
-    let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, increment_num);
-    std::fs::File::create_new(append_dir.join(&append_file_name))?;
-
-    //lets create the manifest file now
-    let manifest_file_name = format!("{}.manifest", args.appendfilename);
-    let manifest_file_path = append_dir.join(manifest_file_name);
-    std::fs::File::create_new(&manifest_file_path)?;
-
-    let manifest_file_contents = format!("file {} seq 1 type i", &append_file_name); //TODO: figure out writer
-    let mut f = std::fs::File::options()
-        .append(true)
-        .open(&manifest_file_path)?;
-    writeln!(&mut f, "{}", manifest_file_contents)?;
-    Ok(())
+    pub fn get_aof_fsync_strategy(&self) -> AofFsyncStrategy {
+        match self.appendfsync.as_str() {
+            "everysec" => AofFsyncStrategy::EverySec,
+            "always" => AofFsyncStrategy::Always,
+            _ => AofFsyncStrategy::Unsupported,
+        }
+    }
 }
-
 /// Static, per-process server configuration. Built once at startup, never mutated.
 #[derive(Clone)]
 pub struct ServerInfo {
@@ -496,36 +487,20 @@ pub async fn init_server() -> Result<(), Box<dyn std::error::Error>> {
     let args = Arc::new(Args::new()?);
     let mut ctx = Context::with_args(args.as_ref());
 
-    //TODO: nice helpers here to factor out this code
     if (args.is_aof_enabled()) {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<resp::Value>();
-
-        ctx.attach_aof_producer(sender);
-
         //lets create the aof artifacts
-        create_append_only_artifacts(&args)?;
-
-        tokio::spawn(async move {
-            let append_dir = args.dir.join(args.appenddirname.clone());
-            let append_file_name = format!("{}.{}.incr.aof", args.appendfilename, 1);
-
-            let mut aof_file = std::fs::File::options()
-                .append(true)
-                .open(append_dir.join(&append_file_name))
-                .unwrap(); //todo handle this unwrap
-
-            //we could just open the file in append only mode
-            while let Some(value) = receiver.recv().await {
-                debug!("Value recieved in AOF channel: {:?}", value);
-                value.encode(&mut aof_file).unwrap(); //todo handle this unwrap
-            }
-        });
+        aof::create_aof_artifacts(&args)?;
+        aof::replay_aof_file(&ctx);
+        aof::write_to_aof_file(&args, &mut ctx)?;
     }
 
     let ctx = Arc::new(ctx); //reinit pattern of doom
 
+    // Should we call this before and then restore state not sure how this works with aof
     // Load the RDB snapshot once, before serving anyone.
-    load_rdb_into_db(&ctx);
+    if (!args.is_aof_enabled()) {
+        load_rdb_into_db(&ctx);
+    }
 
     let addr = format!("127.0.0.1:{}", ctx.args.port);
     let listener = TcpListener::bind(addr).await?;

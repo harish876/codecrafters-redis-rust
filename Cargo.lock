@@ -181,6 +181,7 @@ dependencies = [
  "base64",
  "bytes",
  "clap",
+ "log",
  "thiserror",
  "tokio",
  "tracing",

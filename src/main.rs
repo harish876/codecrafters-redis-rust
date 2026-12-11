@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-
+pub mod aof;
 pub mod command;
 pub mod constants;
 pub mod db;
